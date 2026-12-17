@@ -2,6 +2,8 @@
 
 **Multivariable Calculus Final Project — Real-Time 3D Polar Physics, Navigation & Optimization Lab**
 
+🌐 **Live Playable Website (GitHub Pages)**: https://jerryfoothill.github.io/drift-iceberg-outpost/
+
 ## How to Launch Locally (100% Offline-Ready)
 
 ### Option 1: Double-Click Launcher (macOS)
