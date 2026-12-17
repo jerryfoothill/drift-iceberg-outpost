@@ -1,0 +1,10 @@
+{
+  "name": "drift-melting-iceberg-outpost",
+  "version": "1.0.0",
+  "description": "DRIFT: The Melting Iceberg Outpost — Interactive 3D Multivariable Calculus Simulation Game",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "three": "^0.170.0"
+  }
+}
