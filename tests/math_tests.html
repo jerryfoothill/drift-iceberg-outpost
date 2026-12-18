@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>DRIFT v2.0 — Automated Multivariable Calculus Verification Suite</title>
+  <style>
+    body { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; background: #040d1a; color: #f1f5f9; padding: 24px; max-width: 980px; margin: 0 auto; }
+    h1 { color: #38bdf8; font-size: 1.3rem; }
+    .summary { padding: 12px 16px; border-radius: 10px; margin: 14px 0; font-weight: 700; }
+    .summary.pass { background: rgba(6, 95, 70, 0.55); border: 1px solid #34d399; color: #a7f3d0; }
+    .summary.fail { background: rgba(127, 29, 29, 0.55); border: 1px solid #f87171; color: #fecaca; }
+    .row { padding: 10px 14px; border-radius: 8px; margin-bottom: 8px; background: rgba(12, 31, 52, 0.8); border: 1px solid rgba(125, 211, 252, 0.2); }
+    .tag { display: inline-block; padding: 2px 8px; border-radius: 4px; font-weight: 700; margin-right: 8px; }
+    .tag.pass { background: #059669; color: #fff; }
+    .tag.fail { background: #dc2626; color: #fff; }
+    .detail { display: block; margin-top: 5px; color: #94a3b8; font-size: 0.85rem; }
+  </style>
+</head>
+<body>
+  <h1>DRIFT v2.0 — Reproducible Numerical &amp; Strategy Verification Suite</h1>
+  <div id="summary" class="summary">Running tests...</div>
+  <div id="results"></div>
+  <script type="module">
+    import { runAllMathTests } from './mathTests.mjs';
+    const results = runAllMathTests();
+    const passed = results.filter((r) => r.passed).length;
+    const sumEl = document.getElementById('summary');
+    sumEl.className = `summary ${passed === results.length ? 'pass' : 'fail'}`;
+    sumEl.textContent = `VERIFICATION RESULT: ${passed} / ${results.length} TESTS PASSED`;
+    document.getElementById('results').innerHTML = results
+      .map(
+        (r) => `
+        <div class="row">
+          <span class="tag ${r.passed ? 'pass' : 'fail'}">${r.passed ? 'PASS' : 'FAIL'}</span>
+          <strong>${r.name}</strong>
+          <span class="detail">${r.detail}</span>
+        </div>`
+      )
+      .join('');
+    window.__mathTestResults = { passed, total: results.length, results };
+  </script>
+</body>
+</html>

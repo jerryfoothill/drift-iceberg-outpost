@@ -1,27 +1,32 @@
 /**
- * Three.js Interactive 3D Polar Simulation Viewport
+ * Three.js Interactive 3D Polar Simulation Viewport (v2.0)
  *
- * Renders:
- *   - Dual-layer procedural 3D iceberg (glacial surface z = h(x,y) + 90% submerged glowing abyssal keel z = -k(x,y))
- *   - Internal moraine rock density pocket ρ(x,y,z), Red Center of Mass G, Cyan Center of Buoyancy B, Torque Vector τ, and 5.4m Stability Ring
- *   - Subsurface X-Ray ocean transparency slider (0%–100%)
- *   - 3 Hessian Extrema Ice-Core Beacons (Local Max CORE-α, Local Min CORE-β, Saddle CORE-γ)
- *   - Click-to-place 3D Outpost Modules + live Surface Calculus Hover Probe with translucent Tangent Plane Quad L(x,y)
- *   - Shimmering 3D Aurora Borealis ribbons + 3D Wind Vector Field + Parametric Supply Drone Trajectory r(t) color-coded by Curvature κ(t)
- *   - Dramatic Parabolic Calving Fracture & Sinking Ice Slab physics
- *   - Math X-Ray 3D Overlay (Coordinate Axes, Elevation Contours, Surface Normals, −∇h Runoff Vectors)
+ * Features:
+ *   - Unified geometry source from mathEngine.js (effectiveBoundaryRadius & MORAINE_ROCK_POS -> zero 3D/math drift)
+ *   - 12 independently toggleable mathematical visualization layers (clean default cockpit; zero clutter)
+ *   - Gravity F_g, Buoyancy F_B, Torque τ vectors + Center-of-Mass G_prev before/after ballast delta indicator
+ *   - Real marching-squares 3D elevation contours, clipped Cryo-Shield union mesh, integral domain grid,
+ *     drone curvature & collision danger highlights, and pinned/hover tangent plane L(x,y)
+ *   - Strict recursive WebGL geometry/material disposal (zero memory leaks across resets/cycles)
+ *   - Inertia-scaled rotational spring-damper dynamics & live FPS measurement
  */
 
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import {
   CRITICAL_OFFSET_M,
+  CRYO_RADIUS_M,
+  MORAINE_ROCK_POS,
   SUPPLY_SHIP_POS,
   rawDeckHeight,
   deckDerivatives,
-  polarBoundaryRadius,
+  effectiveBoundaryRadius,
+  isInsideIcebergDomain,
   keelDepth,
-  auroraWindVector
+  auroraWindVector,
+  localDeckTemperature,
+  oceanGradient,
+  oceanTemperature
 } from './mathEngine.js';
 
 // Right-handed mapping: Math (x East, y North, z Up) -> Three.js (X Right, Y Up, -Z North)
@@ -33,14 +38,54 @@ export function threeToMath(vec3) {
   return { x: vec3.x, y: -vec3.z, z: vec3.y };
 }
 
+// Recursive disposal helper to prevent Three.js GPU memory leaks on rebuilds & resets
+function disposeObject3D(root) {
+  if (!root) return;
+  root.traverse((obj) => {
+    if (obj.geometry && typeof obj.geometry.dispose === 'function') {
+      obj.geometry.dispose();
+    }
+    if (obj.material) {
+      if (Array.isArray(obj.material)) {
+        obj.material.forEach((m) => m && typeof m.dispose === 'function' && m.dispose());
+      } else if (typeof obj.material.dispose === 'function') {
+        obj.material.dispose();
+      }
+    }
+  });
+}
+
+function clearGroup(group) {
+  while (group.children.length > 0) {
+    const child = group.children[0];
+    group.remove(child);
+    disposeObject3D(child);
+  }
+}
+
+export const DEFAULT_LAYERS = Object.freeze({
+  thermalHeatmap: false,       // 3D thermal overlay (2D ocean map stays visible in left panel)
+  gradientField: false,        // 3D -∇h & wind vectors + boosted 2D -∇T
+  contours: false,             // 3D elevation contour rings h(x,y) = c
+  tangentPlane: false,         // 3D tangent plane quad L(x,y) & normal n
+  criticalPoints: true,        // Core extrema beacons α/β/γ (essential gameplay markers)
+  integralDomain: false,       // Double integral grid R & clipped boundary outline
+  submergedVolume: false,      // Quick full subsurface X-Ray keel focus
+  centerMassBuoyancy: true,    // G, B, stability ring & before/after ballast delta
+  forcesTorque: false,         // F_g (Red), F_B (Cyan), Torque τ (Gold) vectors
+  droneTrajectory: true,       // 3D Bézier flight curve r(τ)
+  droneCurvatureDanger: false, // Curvature color ribbon + danger markers + speed ticks
+  cryoCoverage: false          // True clipped union protection mesh R ∩ (⋃ D_i)
+});
+
 export class PolarScene3D {
   constructor(container, callbacks) {
     this.container = container;
-    this.callbacks = callbacks; // { onHoverSurface, onClickSurface, onClickModule }
+    this.callbacks = callbacks;
     this.clock = new THREE.Clock();
 
-    this.subsurfaceXray = 0.35; // 0 = opaque sea, 1 = crystal clear abyssal X-ray
-    this.mathXray = false;
+    this.layers = { ...DEFAULT_LAYERS };
+    this.subsurfaceXray = 0.38;
     this.stormActive = false;
 
     this.currentPitch = 0;
@@ -49,9 +94,25 @@ export class PolarScene3D {
     this.velRoll = 0;
     this.capsizeAnimProgress = 0;
 
+    // Previous G snapshot for before/after counterweight delta visualization
+    this.prevG = null;
+    this.pinnedSite = null;
+
     // Active animations
-    this.droneAnim = { active: false, t: 0, carryingCore: false, points: [] };
+    this.droneAnim = {
+      active: false,
+      t: 0,
+      carryingCore: false,
+      points: [],
+      speedMultiplier: 1.0,
+      onComplete: null
+    };
     this.calvedChunks = [];
+
+    // Live FPS tracking
+    this._fpsFrames = 0;
+    this._fpsLastTime = performance.now();
+    this.measuredFps = 60;
 
     this._initEngine();
     this._buildEnvironment();
@@ -60,6 +121,7 @@ export class PolarScene3D {
     this._buildHoverProbe();
     this._buildDroneSystem();
     this._bindInteractions();
+    this.applyLayerVisibility();
   }
 
   _initEngine() {
@@ -68,10 +130,10 @@ export class PolarScene3D {
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x040d1a);
-    this.scene.fog = new THREE.FogExp2(0x051324, 0.0042);
+    this.scene.fog = new THREE.FogExp2(0x051324, 0.004);
 
     this.camera = new THREE.PerspectiveCamera(44, w / h, 0.5, 450);
-    this.camera.position.set(68, 34, 74);
+    this.camera.position.set(68, 36, 74);
 
     this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
     this.renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
@@ -83,12 +145,11 @@ export class PolarScene3D {
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = true;
     this.controls.dampingFactor = 0.06;
-    this.controls.target.set(0, -7.5, 0);
-    this.controls.minDistance = 28;
-    this.controls.maxDistance = 185;
-    this.controls.maxPolarAngle = Math.PI * 0.66; // Allow underwater abyssal camera angle!
+    this.controls.target.set(0, -6.5, 0);
+    this.controls.minDistance = 26;
+    this.controls.maxDistance = 190;
+    this.controls.maxPolarAngle = Math.PI * 0.68;
 
-    // Resize observer
     this.resizeObserver = new ResizeObserver(() => this._onResize());
     this.resizeObserver.observe(this.container);
   }
@@ -103,35 +164,30 @@ export class PolarScene3D {
   }
 
   _buildEnvironment() {
-    // Polar twilight lighting
-    const hemi = new THREE.HemisphereLight(0xbbe6ff, 0x06233f, 0.95);
+    const hemi = new THREE.HemisphereLight(0xbbe6ff, 0x06233f, 0.96);
     this.scene.add(hemi);
 
     const sun = new THREE.DirectionalLight(0xfff1dc, 1.45);
     sun.position.set(-65, 58, 45);
     this.scene.add(sun);
 
-    const rimLight = new THREE.DirectionalLight(0x38bdf8, 0.75);
+    const rimLight = new THREE.DirectionalLight(0x38bdf8, 0.78);
     rimLight.position.set(60, 22, -55);
     this.scene.add(rimLight);
 
-    // Abyssal underwater upward bioluminescent scatter light
-    this.abyssLight = new THREE.PointLight(0x06b6d4, 2.8, 120);
+    this.abyssLight = new THREE.PointLight(0x06b6d4, 2.8, 125);
     this.abyssLight.position.set(0, -28, 0);
     this.scene.add(this.abyssLight);
 
-    // Ocean Water Surface Mesh (with dynamic X-Ray transparency)
-    const seaGeo = new THREE.PlaneGeometry(340, 340, 56, 56);
+    // Ocean Water Surface
+    const seaGeo = new THREE.PlaneGeometry(340, 340, 48, 48);
     seaGeo.rotateX(-Math.PI / 2);
     this.seaGeo = seaGeo;
-    this.seaBaseY = new Float32Array(seaGeo.attributes.position.count);
-
     this.seaMat = new THREE.MeshPhysicalMaterial({
       color: 0x073152,
       emissive: 0x03182b,
       roughness: 0.18,
       metalness: 0.12,
-      transmission: 0.0,
       transparent: true,
       opacity: 0.74,
       depthWrite: false,
@@ -140,17 +196,16 @@ export class PolarScene3D {
     this.seaMesh = new THREE.Mesh(seaGeo, this.seaMat);
     this.scene.add(this.seaMesh);
 
-    // Subtle ocean coordinate horizon ring
     const horizonGrid = new THREE.PolarGridHelper(95, 12, 6, 64, 0x0e4a6f, 0x082a42);
     horizonGrid.position.y = -0.08;
     this.scene.add(horizonGrid);
 
-    // 3D Shimmering Aurora Borealis Ribbon Curtains in the northern sky
-    const auroraGeo = new THREE.PlaneGeometry(190, 34, 72, 8);
+    // Aurora Borealis Ribbon Curtains
+    const auroraGeo = new THREE.PlaneGeometry(190, 34, 60, 6);
     const colors = [];
     const pos = auroraGeo.attributes.position;
     for (let i = 0; i < pos.count; i++) {
-      const vNorm = (pos.getY(i) + 17) / 34; // 0 bottom -> 1 top
+      const vNorm = (pos.getY(i) + 17) / 34;
       const c = new THREE.Color();
       c.setHSL(0.46 + 0.18 * vNorm, 0.92, 0.45 * (1 - Math.abs(vNorm - 0.35)));
       colors.push(c.r, c.g, c.b);
@@ -160,7 +215,7 @@ export class PolarScene3D {
     this.auroraMat = new THREE.MeshBasicMaterial({
       vertexColors: true,
       transparent: true,
-      opacity: 0.38,
+      opacity: 0.36,
       blending: THREE.AdditiveBlending,
       side: THREE.DoubleSide,
       depthWrite: false
@@ -169,8 +224,8 @@ export class PolarScene3D {
     this.auroraMesh.position.set(0, 44, -95);
     this.scene.add(this.auroraMesh);
 
-    // Drifting polar snow particles
-    const snowCount = 320;
+    // Drifting snow particles
+    const snowCount = 260;
     const snowPos = new Float32Array(snowCount * 3);
     for (let i = 0; i < snowCount; i++) {
       snowPos[i * 3] = (Math.random() - 0.5) * 160;
@@ -181,20 +236,20 @@ export class PolarScene3D {
     snowGeo.setAttribute('position', new THREE.BufferAttribute(snowPos, 3));
     const snowMat = new THREE.PointsMaterial({
       color: 0xe0f2fe,
-      size: 0.55,
+      size: 0.52,
       transparent: true,
-      opacity: 0.55
+      opacity: 0.5
     });
     this.snowPoints = new THREE.Points(snowGeo, snowMat);
     this.scene.add(this.snowPoints);
   }
 
   _buildSupplyVessel() {
-    // Distant Polar Research Icebreaker Ship at SUPPLY_SHIP_POS
     const ship = new THREE.Group();
-    const hullGeo = new THREE.BoxGeometry(11, 3.2, 4.4);
-    const hullMat = new THREE.MeshStandardMaterial({ color: 0xd9483b, roughness: 0.45 });
-    const hull = new THREE.Mesh(hullGeo, hullMat);
+    const hull = new THREE.Mesh(
+      new THREE.BoxGeometry(11, 3.2, 4.4),
+      new THREE.MeshStandardMaterial({ color: 0xd9483b, roughness: 0.45 })
+    );
     hull.position.y = 1.4;
     ship.add(hull);
 
@@ -216,8 +271,7 @@ export class PolarScene3D {
     beacon.position.set(-1.2, 7.2, 0);
     ship.add(beacon);
 
-    const p = mathToThree(SUPPLY_SHIP_POS.x, SUPPLY_SHIP_POS.y, 0);
-    ship.position.copy(p);
+    ship.position.copy(mathToThree(SUPPLY_SHIP_POS.x, SUPPLY_SHIP_POS.y, 0));
     ship.rotation.y = -0.65;
     this.supplyVessel = ship;
     this.scene.add(ship);
@@ -227,12 +281,12 @@ export class PolarScene3D {
     this.icebergPivot = new THREE.Group();
     this.scene.add(this.icebergPivot);
 
-    // 1. Above-water glacial deck mesh (raycast target for hover probe & building deployment)
+    // 1. Above-water glacial deck mesh
     this.deckMat = new THREE.MeshPhysicalMaterial({
       vertexColors: true,
-      roughness: 0.25,
+      roughness: 0.26,
       metalness: 0.05,
-      clearcoat: 0.35,
+      clearcoat: 0.32,
       flatShading: true,
       transparent: true,
       opacity: 0.96
@@ -240,7 +294,7 @@ export class PolarScene3D {
     this.deckMesh = new THREE.Mesh(new THREE.BufferGeometry(), this.deckMat);
     this.icebergPivot.add(this.deckMesh);
 
-    // 2. Submerged 90% Abyssal Glacial Keel mesh (translucent sapphire ice)
+    // 2. Submerged Abyssal Glacial Keel
     this.keelMat = new THREE.MeshPhongMaterial({
       vertexColors: true,
       color: 0x38bdf8,
@@ -255,7 +309,7 @@ export class PolarScene3D {
     this.keelMesh = new THREE.Mesh(new THREE.BufferGeometry(), this.keelMat);
     this.icebergPivot.add(this.keelMesh);
 
-    // 3. Embedded Moraine Basalt Rock Inclusion at (-11, 7, -15) visualizing varying ρ(x,y,z)!
+    // 3. Embedded Moraine Basalt Rock Inclusion anchored at exact MORAINE_ROCK_POS!
     this.moraineGroup = new THREE.Group();
     const rockMat = new THREE.MeshStandardMaterial({
       color: 0x78350f,
@@ -264,36 +318,46 @@ export class PolarScene3D {
       flatShading: true
     });
     const rockMain = new THREE.Mesh(new THREE.DodecahedronGeometry(4.4, 0), rockMat);
-    rockMain.position.copy(mathToThree(-11, 7, -15));
-    const rockSub = new THREE.Mesh(new THREE.DodecahedronGeometry(2.8, 0), rockMat);
-    rockSub.position.copy(mathToThree(-7.8, 9.2, -12.5));
+    rockMain.position.copy(mathToThree(MORAINE_ROCK_POS.x, MORAINE_ROCK_POS.y, MORAINE_ROCK_POS.z));
+    const rockSub = new THREE.Mesh(new THREE.DodecahedronGeometry(2.6, 0), rockMat);
+    rockSub.position.copy(
+      mathToThree(MORAINE_ROCK_POS.x + 3.0, MORAINE_ROCK_POS.y + 1.5, MORAINE_ROCK_POS.z + 1.8)
+    );
     this.moraineGroup.add(rockMain, rockSub);
     this.icebergPivot.add(this.moraineGroup);
 
-    // 4. Center of Mass G (Red) & Center of Buoyancy B (Cyan) + Stability Envelope Ring + Torque Vector
+    // 4. Center of Mass G, Buoyancy B, Stability Ring & Before/After Delta Ghost
     this.balanceGroup = new THREE.Group();
     this.icebergPivot.add(this.balanceGroup);
 
     this.gSphere = new THREE.Mesh(
-      new THREE.SphereGeometry(1.45, 20, 20),
+      new THREE.SphereGeometry(1.45, 18, 18),
       new THREE.MeshBasicMaterial({ color: 0xef4444, depthTest: false })
     );
     this.gSphere.renderOrder = 10;
 
+    this.gPrevGhost = new THREE.Mesh(
+      new THREE.SphereGeometry(1.15, 14, 14),
+      new THREE.MeshBasicMaterial({ color: 0xfb923c, wireframe: true, transparent: true, opacity: 0.85, depthTest: false })
+    );
+    this.gPrevGhost.renderOrder = 9;
+    this.gPrevGhost.visible = false;
+
+    this.gShiftArrow = new THREE.ArrowHelper(new THREE.Vector3(1, 0, 0), new THREE.Vector3(), 3, 0xfb923c, 1.0, 0.55);
+    this.gShiftArrow.visible = false;
+
     this.bSphere = new THREE.Mesh(
-      new THREE.SphereGeometry(1.35, 20, 20),
+      new THREE.SphereGeometry(1.35, 18, 18),
       new THREE.MeshBasicMaterial({ color: 0x22d3ee, depthTest: false })
     );
     this.bSphere.renderOrder = 10;
 
-    // Projected G dot on waterline stability ring
     this.gProjDot = new THREE.Mesh(
-      new THREE.SphereGeometry(0.85, 16, 16),
+      new THREE.SphereGeometry(0.82, 14, 14),
       new THREE.MeshBasicMaterial({ color: 0xf87171, depthTest: false })
     );
     this.gProjDot.renderOrder = 11;
 
-    // Stability ring of radius CRITICAL_OFFSET_M = 5.4m around B_xy
     const ringGeo = new THREE.RingGeometry(CRITICAL_OFFSET_M - 0.28, CRITICAL_OFFSET_M, 48);
     ringGeo.rotateX(-Math.PI / 2);
     this.stabilityRingMat = new THREE.MeshBasicMaterial({
@@ -306,104 +370,101 @@ export class PolarScene3D {
     this.stabilityRing = new THREE.Mesh(ringGeo, this.stabilityRingMat);
     this.stabilityRing.renderOrder = 9;
 
-    // Plumb line connecting G to projected G on stability ring
     this.plumbLine = new THREE.Line(
       new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]),
       new THREE.LineDashedMaterial({ color: 0xf87171, dashSize: 0.9, gapSize: 0.5, depthTest: false })
     );
     this.plumbLine.renderOrder = 9;
 
-    // Torque vector arrow τ = (r_G - r_B) × F_g
-    this.torqueArrow = new THREE.ArrowHelper(
-      new THREE.Vector3(1, 0, 0),
-      new THREE.Vector3(),
-      6,
-      0xfbbf24,
-      1.6,
-      0.9
-    );
-
     this.balanceGroup.add(
       this.gSphere,
+      this.gPrevGhost,
+      this.gShiftArrow,
       this.bSphere,
       this.gProjDot,
       this.stabilityRing,
-      this.plumbLine,
-      this.torqueArrow
+      this.plumbLine
     );
 
-    // 5. 3 Ancient Ice-Core Extrema Beacons Group
+    // 5. Forces & Torque Layer Group (Gravity F_g, Buoyancy F_B, Torque τ)
+    this.forcesGroup = new THREE.Group();
+    this.icebergPivot.add(this.forcesGroup);
+
+    this.gravityArrow = new THREE.ArrowHelper(new THREE.Vector3(0, -1, 0), new THREE.Vector3(), 11, 0xef4444, 1.9, 1.0);
+    this.buoyancyArrow = new THREE.ArrowHelper(new THREE.Vector3(0, 1, 0), new THREE.Vector3(), 11, 0x22d3ee, 1.9, 1.0);
+    this.torqueArrow = new THREE.ArrowHelper(new THREE.Vector3(1, 0, 0), new THREE.Vector3(), 7, 0xfbbf24, 1.7, 0.95);
+    this.forcesGroup.add(this.gravityArrow, this.buoyancyArrow, this.torqueArrow);
+
+    // 6. Independent Math Layer Groups
     this.coresGroup = new THREE.Group();
-    this.icebergPivot.add(this.coresGroup);
-
-    // 6. Deployed Outpost Modules Group
     this.modulesGroup = new THREE.Group();
-    this.icebergPivot.add(this.modulesGroup);
+    this.gradientGroup = new THREE.Group();
+    this.contoursGroup = new THREE.Group();
+    this.integralDomainGroup = new THREE.Group();
+    this.cryoUnionGroup = new THREE.Group();
+    this.axesGroup = new THREE.Group();
 
-    // 7. Math X-Ray 3D Overlay Group (Axes, Contours, −∇h Arrows, Wind Vectors)
-    this.xrayGroup = new THREE.Group();
-    this.xrayGroup.visible = false;
-    this.icebergPivot.add(this.xrayGroup);
-    this._buildStaticXrayHelpers();
+    this.icebergPivot.add(
+      this.coresGroup,
+      this.modulesGroup,
+      this.gradientGroup,
+      this.contoursGroup,
+      this.integralDomainGroup,
+      this.cryoUnionGroup,
+      this.axesGroup
+    );
+
+    // 3D Coordinate Axes (shown with Gradient or Integral Domain layer)
+    const xArrow = new THREE.ArrowHelper(new THREE.Vector3(1, 0, 0), new THREE.Vector3(0, 0.4, 0), 42, 0xf87171, 2.0, 1.0);
+    const yArrow = new THREE.ArrowHelper(new THREE.Vector3(0, 0, -1), new THREE.Vector3(0, 0.4, 0), 42, 0x4ade80, 2.0, 1.0);
+    const zArrow = new THREE.ArrowHelper(new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, -32, 0), 54, 0x60a5fa, 2.0, 1.0);
+    this.axesGroup.add(xArrow, yArrow, zArrow);
+
+    // 3D Aurora Wind Field in world space
+    this.windFieldGroup = new THREE.Group();
+    this.scene.add(this.windFieldGroup);
+    this._rebuildWindField(1.0, 0);
   }
 
-  _buildStaticXrayHelpers() {
-    // 3D Coordinate Axes (-42m .. +42m)
-    const xArrow = new THREE.ArrowHelper(new THREE.Vector3(1, 0, 0), new THREE.Vector3(0, 0.4, 0), 42, 0xf87171, 2.2, 1.1);
-    const yArrow = new THREE.ArrowHelper(new THREE.Vector3(0, 0, -1), new THREE.Vector3(0, 0.4, 0), 42, 0x4ade80, 2.2, 1.1);
-    const zArrow = new THREE.ArrowHelper(new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, -32, 0), 54, 0x60a5fa, 2.2, 1.1);
-    this.xrayGroup.add(xArrow, yArrow, zArrow);
-
-    this.contourGroup = new THREE.Group();
-    this.xrayGroup.add(this.contourGroup);
-
-    // 3D Aurora Wind Field arrows in world space
-    this.windFieldGroup = new THREE.Group();
-    this.windFieldGroup.visible = false;
-    this.scene.add(this.windFieldGroup);
+  _rebuildWindField(stormIntensity = 1.0, windShiftRad = 0) {
+    clearGroup(this.windFieldGroup);
     for (let x = -45; x <= 25; x += 22) {
       for (let y = -35; y <= 25; y += 20) {
         const z = 20;
-        const w = auroraWindVector(x, y, z, 1.0);
+        const w = auroraWindVector(x, y, z, stormIntensity, windShiftRad);
         const dir = mathToThree(w.x, w.y, w.z).normalize();
-        const arr = new THREE.ArrowHelper(dir, mathToThree(x, y, z), 5.5, 0xa855f7, 1.4, 0.7);
+        const len = Math.min(8.5, 4.2 + Math.hypot(w.x, w.y, w.z) * 0.45);
+        const arr = new THREE.ArrowHelper(dir, mathToThree(x, y, z), len, 0xa855f7, 1.3, 0.65);
         this.windFieldGroup.add(arr);
       }
     }
   }
 
   _buildHoverProbe() {
-    // Translucent Tangent Plane Quad L(x,y) = h(x0,y0) + h_x(x-x0) + h_y(y-y0) + Normal Arrow n
     this.probeGroup = new THREE.Group();
     this.probeGroup.visible = false;
     this.icebergPivot.add(this.probeGroup);
 
-    const planeGeo = new THREE.PlaneGeometry(5.5, 5.5, 4, 4);
-    const planeMat = new THREE.MeshBasicMaterial({
-      color: 0x38bdf8,
-      transparent: true,
-      opacity: 0.34,
-      side: THREE.DoubleSide,
-      depthWrite: false
-    });
-    this.tangentQuad = new THREE.Mesh(planeGeo, planeMat);
+    const planeGeo = new THREE.PlaneGeometry(5.2, 5.2, 4, 4);
+    this.tangentQuad = new THREE.Mesh(
+      planeGeo,
+      new THREE.MeshBasicMaterial({
+        color: 0x38bdf8,
+        transparent: true,
+        opacity: 0.36,
+        side: THREE.DoubleSide,
+        depthWrite: false
+      })
+    );
     const wire = new THREE.LineSegments(
       new THREE.WireframeGeometry(planeGeo),
-      new THREE.LineBasicMaterial({ color: 0x7dd3fc, transparent: true, opacity: 0.75 })
+      new THREE.LineBasicMaterial({ color: 0x7dd3fc, transparent: true, opacity: 0.8 })
     );
     this.tangentQuad.add(wire);
 
-    this.normalArrow = new THREE.ArrowHelper(
-      new THREE.Vector3(0, 1, 0),
-      new THREE.Vector3(),
-      5.0,
-      0xfbbf24,
-      1.2,
-      0.65
-    );
-
+    this.normalArrow = new THREE.ArrowHelper(new THREE.Vector3(0, 1, 0), new THREE.Vector3(), 5.2, 0xfbbf24, 1.2, 0.65);
     this.probeRing = new THREE.Mesh(
-      new THREE.RingGeometry(1.9, 2.3, 32).rotateX(-Math.PI / 2),
+      new THREE.RingGeometry(1.9, 2.35, 32).rotateX(-Math.PI / 2),
       new THREE.MeshBasicMaterial({ color: 0x22d3ee, side: THREE.DoubleSide })
     );
 
@@ -411,14 +472,24 @@ export class PolarScene3D {
   }
 
   _buildDroneSystem() {
-    // Curvature-colored 3D parametric trajectory ribbon r(t)
+    this.droneTrajGroup = new THREE.Group();
+    this.scene.add(this.droneTrajGroup);
+
     this.trajectoryLine = new THREE.Line(
       new THREE.BufferGeometry(),
-      new THREE.LineBasicMaterial({ vertexColors: true, linewidth: 2 })
+      new THREE.LineBasicMaterial({ vertexColors: true })
     );
-    this.scene.add(this.trajectoryLine);
+    this.droneTrajGroup.add(this.trajectoryLine);
 
-    // 3D Quad-Rotor Supply Drone Mesh
+    // Control points P1, P2 + dashed control polygon
+    this.droneControlGroup = new THREE.Group();
+    this.droneTrajGroup.add(this.droneControlGroup);
+
+    // Curvature danger markers + clearance drop lines + speed ticks
+    this.droneDangerGroup = new THREE.Group();
+    this.scene.add(this.droneDangerGroup);
+
+    // 3D Quad-Rotor Supply Drone
     const drone = new THREE.Group();
     const body = new THREE.Mesh(
       new THREE.OctahedronGeometry(1.15, 0),
@@ -427,8 +498,7 @@ export class PolarScene3D {
     body.scale.set(1.3, 0.55, 1.3);
     drone.add(body);
 
-    const rotorGeo = new THREE.RingGeometry(0.45, 0.72, 16);
-    rotorGeo.rotateX(-Math.PI / 2);
+    const rotorGeo = new THREE.RingGeometry(0.45, 0.72, 16).rotateX(-Math.PI / 2);
     const rotorMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8, side: THREE.DoubleSide });
     [
       [1.2, 0.3, 1.2],
@@ -441,57 +511,111 @@ export class PolarScene3D {
       drone.add(r);
     });
 
-    // Glowing golden Ice-Core payload canister beneath drone
     this.dronePayload = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.42, 0.42, 1.2, 12),
+      new THREE.CylinderGeometry(0.45, 0.45, 1.3, 12),
       new THREE.MeshBasicMaterial({ color: 0xfbbf24 })
     );
     this.dronePayload.position.y = -0.95;
     drone.add(this.dronePayload);
 
-    const droneLight = new THREE.PointLight(0x38bdf8, 2.2, 18);
-    drone.add(droneLight);
-
+    drone.add(new THREE.PointLight(0x38bdf8, 2.2, 18));
     drone.visible = false;
     this.droneMesh = drone;
     this.scene.add(drone);
   }
 
   /**
-   * Rebuilds procedural 3D Dual-Layer Iceberg Geometry whenever meltScale, asymmetry, or calving changes
+   * Sets independent layer flags and updates visibility / overlays immediately
    */
-  rebuildIcebergGeometry(state, extrema, extractedIds) {
+  setLayer(name, enabled, simSnapshot = null) {
+    if (!(name in this.layers)) return;
+    this.layers[name] = Boolean(enabled);
+    this.applyLayerVisibility();
+
+    if (simSnapshot) {
+      const { state, extrema, coreStates, placedModules, nav, balance } = simSnapshot;
+      if (name === 'thermalHeatmap') {
+        this.rebuildIcebergGeometry(state, extrema, coreStates, placedModules, nav);
+      } else if (name === 'gradientField' && enabled) {
+        this._rebuildGradientArrows(state);
+      } else if (name === 'contours' && enabled) {
+        this._rebuildContourRings(state);
+      } else if (name === 'integralDomain' && enabled) {
+        this._rebuildIntegralDomainOverlay(state);
+      } else if (name === 'cryoCoverage' && enabled) {
+        this._rebuildCryoUnionOverlay(state, placedModules, balance);
+      } else if (name === 'droneCurvatureDanger' && this.lastDroneData) {
+        this.updateDroneTrajectory(this.lastDroneData);
+      }
+    }
+  }
+
+  setLayersBatch(partialLayers, simSnapshot = null) {
+    Object.assign(this.layers, partialLayers);
+    this.applyLayerVisibility();
+    if (simSnapshot) {
+      const { state, extrema, coreStates, placedModules, nav, balance } = simSnapshot;
+      this.rebuildIcebergGeometry(state, extrema, coreStates, placedModules, nav, balance);
+      if (this.lastDroneData) this.updateDroneTrajectory(this.lastDroneData);
+    }
+  }
+
+  applyLayerVisibility() {
+    this.coresGroup.visible = this.layers.criticalPoints;
+    this.balanceGroup.visible = this.layers.centerMassBuoyancy;
+    this.forcesGroup.visible = this.layers.forcesTorque;
+    this.gradientGroup.visible = this.layers.gradientField;
+    this.contoursGroup.visible = this.layers.contours;
+    this.integralDomainGroup.visible = this.layers.integralDomain;
+    this.cryoUnionGroup.visible = this.layers.cryoCoverage;
+    this.axesGroup.visible = this.layers.gradientField || this.layers.integralDomain;
+    this.windFieldGroup.visible = this.layers.gradientField || this.stormActive;
+    this.droneTrajGroup.visible = this.layers.droneTrajectory || this.layers.droneCurvatureDanger;
+    this.droneDangerGroup.visible = this.layers.droneCurvatureDanger || Boolean(this.lastDroneData && !this.lastDroneData.safeFlight);
+
+    // Submerged volume layer boosts underwater visibility cleanly
+    const effectiveSub = this.layers.submergedVolume ? Math.max(0.88, this.subsurfaceXray) : this.subsurfaceXray;
+    this._applySubsurfaceOpacity(effectiveSub);
+
+    // Tangent plane visibility
+    if (this.pinnedSite) {
+      this._updateProbeVisual(this.pinnedSite.x0, this.pinnedSite.y0, true);
+    } else if (!this.layers.tangentPlane) {
+      this.tangentQuad.visible = false;
+      this.normalArrow.visible = false;
+    }
+  }
+
+  _applySubsurfaceOpacity(val01) {
+    const v = Math.max(0, Math.min(1, val01));
+    this.seaMat.opacity = 0.8 - v * 0.72;
+    this.deckMat.opacity = 0.98 - Math.max(0, v - 0.25) * 0.54;
+    this.abyssLight.intensity = 2.4 + v * 5.0;
+  }
+
+  setSubsurfaceXray(val01) {
+    this.subsurfaceXray = Math.max(0, Math.min(1, val01));
+    const eff = this.layers.submergedVolume ? Math.max(0.88, this.subsurfaceXray) : this.subsurfaceXray;
+    this._applySubsurfaceOpacity(eff);
+  }
+
+  /**
+   * Rebuilds procedural 3D Dual-Layer Iceberg Geometry using EXACT unified effectiveBoundaryRadius(theta, state)
+   */
+  rebuildIcebergGeometry(state, extrema, coreStates, placedModules = [], nav = null, balance = null) {
+    this.lastState = state;
+    this.lastExtrema = extrema;
+    this.lastCoreStates = coreStates;
+
     const NR = 26;
     const NT = 64;
+    const stride = NT + 1;
+    const cryoMods = placedModules.filter((m) => m.type === 'cryo');
+    const t = Math.max(0, (state.cycle || 1) - 1);
+    const ambT = nav ? nav.T : oceanTemperature(state.worldX || 0, state.worldY || 0, t);
+    const navGrad = nav || oceanGradient(state.worldX || 0, state.worldY || 0, t);
 
-    // Max clipped radius at angle theta respecting parabolic calving fractures
-    const effectiveMaxRadius = (theta) => {
-      let rMax = polarBoundaryRadius(theta, state);
-      const cx = Math.cos(theta);
-      const sy = Math.sin(theta);
-      for (const frac of state.calvingFractures) {
-        const cosP = Math.cos(frac.angle);
-        const sinP = Math.sin(frac.angle);
-        // Binary search exact intersection along ray theta if ray crosses fracture
-        const ux = rMax * cx * cosP + rMax * sy * sinP;
-        const vx = -rMax * cx * sinP + rMax * sy * cosP;
-        if (ux > frac.offset - frac.curvature * vx * vx) {
-          let lo = 4;
-          let hi = rMax;
-          for (let k = 0; k < 12; k++) {
-            const mid = 0.5 * (lo + hi);
-            const u = mid * (cx * cosP + sy * sinP);
-            const v = mid * (-cx * sinP + sy * cosP);
-            if (u > frac.offset - frac.curvature * v * v) hi = mid;
-            else lo = mid;
-          }
-          rMax = Math.min(rMax, lo);
-        }
-      }
-      return Math.max(5.5, rMax);
-    };
-
-    // --- 1. Build Above-Water Deck + Cliff Skirt ---
+    // --- 1. Above-water glacial deck ---
     const deckPos = [];
     const deckCol = [];
     const deckIdx = [];
@@ -500,29 +624,30 @@ export class PolarScene3D {
       const s = ir / NR;
       for (let it = 0; it <= NT; it++) {
         const theta = (it / NT) * Math.PI * 2;
-        const rEdge = effectiveMaxRadius(theta);
+        const rEdge = effectiveBoundaryRadius(theta, state);
         const r = s * rEdge;
         const x = r * Math.cos(theta);
         const y = r * Math.sin(theta);
-        // Subtle crystalline facet micro-relief away from smooth origin
-        const facetNoise =
-          ir > 1 && ir < NR
-            ? 0.26 * Math.sin(5 * theta + ir * 0.9) * Math.cos(3 * theta - ir * 0.7)
-            : 0;
-        const z = ir === NR ? 0.12 : rawDeckHeight(x, y, state.meltScale) + facetNoise;
+        const z = ir === NR ? 0.1 : rawDeckHeight(x, y, state.meltScale);
 
         const p = mathToThree(x, y, z);
         deckPos.push(p.x, p.y, p.z);
 
-        // Vertex color: crisp snow white on peaks -> frosted glacial cyan in cryo-basin & rim
-        const hNorm = Math.max(0, Math.min(1, (z - 1.5) / 10.5));
-        const c = new THREE.Color().lerpColors(new THREE.Color(0x67e8f9), new THREE.Color(0xf8fafc), hNorm);
-        if (ir >= NR - 1) c.lerp(new THREE.Color(0x38bdf8), 0.45);
+        let c;
+        if (this.layers.thermalHeatmap) {
+          const lt = localDeckTemperature(x, y, ambT, navGrad, cryoMods, state.cryoPowerX ?? 52, state.meltScale);
+          const tn = Math.max(0, Math.min(1, (lt.T_ice + 3.5) / 8.5));
+          c = new THREE.Color().lerpColors(new THREE.Color(0x0284c7), new THREE.Color(0xf97316), tn);
+          if (lt.insideUnion) c.lerp(new THREE.Color(0x22d3ee), 0.35);
+        } else {
+          const hNorm = Math.max(0, Math.min(1, (z - 1.5) / 10.5));
+          c = new THREE.Color().lerpColors(new THREE.Color(0x67e8f9), new THREE.Color(0xf8fafc), hNorm);
+          if (ir >= NR - 1) c.lerp(new THREE.Color(0x38bdf8), 0.45);
+        }
         deckCol.push(c.r, c.g, c.b);
       }
     }
 
-    const stride = NT + 1;
     for (let ir = 0; ir < NR; ir++) {
       for (let it = 0; it < NT; it++) {
         const a = ir * stride + it;
@@ -541,7 +666,7 @@ export class PolarScene3D {
     this.deckMesh.geometry.dispose();
     this.deckMesh.geometry = newDeckGeo;
 
-    // --- 2. Build 90%-Submerged Abyssal Glacial Keel ---
+    // --- 2. Submerged Abyssal Glacial Keel ---
     const keelPos = [];
     const keelCol = [];
     const keelIdx = [];
@@ -551,7 +676,7 @@ export class PolarScene3D {
       const s = ir / NKR;
       for (let it = 0; it <= NT; it++) {
         const theta = (it / NT) * Math.PI * 2;
-        const rEdge = effectiveMaxRadius(theta);
+        const rEdge = effectiveBoundaryRadius(theta, state);
         const r = s * rEdge;
         const x = r * Math.cos(theta);
         const y = r * Math.sin(theta);
@@ -583,53 +708,61 @@ export class PolarScene3D {
     this.keelMesh.geometry.dispose();
     this.keelMesh.geometry = newKeelGeo;
 
-    // --- 3. Update 3 Ancient Ice-Core Extrema Beacons ---
-    this._rebuildIceCoreBeacons(extrema, extractedIds);
-
-    // --- 4. Rebuild Math X-Ray Surface Gradient & Contour Vectors ---
-    if (this.mathXray) {
-      this._rebuildXraySurfaceVectors(state, effectiveMaxRadius);
-    }
+    // --- 3. Beacons & Active Math Overlays ---
+    this._rebuildIceCoreBeacons(extrema, coreStates);
+    if (this.layers.gradientField) this._rebuildGradientArrows(state);
+    if (this.layers.contours) this._rebuildContourRings(state);
+    if (this.layers.integralDomain) this._rebuildIntegralDomainOverlay(state);
+    if (this.layers.cryoCoverage) this._rebuildCryoUnionOverlay(state, placedModules, balance);
   }
 
-  _rebuildIceCoreBeacons(extrema, extractedIds) {
-    while (this.coresGroup.children.length) {
-      this.coresGroup.remove(this.coresGroup.children[0]);
-    }
+  _rebuildIceCoreBeacons(extrema, coreStates) {
+    clearGroup(this.coresGroup);
 
     const palette = {
-      local_max: 0xfbbf24, // Gold: Glacial Apex (Local Max)
-      local_min: 0x22d3ee, // Cyan: Sheltered Cryo-Basin (Local Min)
-      saddle: 0xe879f9     // Magenta: Bifurcation Ridge (Saddle Point)
+      local_max: 0xfbbf24, // Gold: Local Max (CORE-α)
+      local_min: 0x22d3ee, // Cyan: Local Min (CORE-β)
+      saddle: 0xe879f9     // Magenta: Saddle (CORE-γ)
     };
 
     extrema.forEach((site) => {
-      const done = extractedIds.has(site.id);
-      const color = done ? 0x10b981 : palette[site.type];
+      const st = coreStates?.[site.id]?.status || 'untapped';
+      const delivered = st === 'delivered';
+      const extracted = st === 'extracted' || st === 'in_transit';
+      const color = delivered ? 0x10b981 : extracted ? 0x38bdf8 : palette[site.type];
       const g = new THREE.Group();
 
-      // Crystal core column extending down into the ice + glowing beacon above
       const crystal = new THREE.Mesh(
-        new THREE.OctahedronGeometry(done ? 0.85 : 1.25, 0),
-        new THREE.MeshBasicMaterial({ color, wireframe: done })
+        new THREE.OctahedronGeometry(delivered ? 0.8 : 1.25, 0),
+        new THREE.MeshBasicMaterial({ color, wireframe: delivered })
       );
       crystal.scale.set(0.8, 1.8, 0.8);
-      crystal.position.y = 2.2;
+      crystal.position.y = 2.3;
       g.add(crystal);
 
       const shaft = new THREE.Mesh(
         new THREE.CylinderGeometry(0.28, 0.28, 10, 10),
-        new THREE.MeshBasicMaterial({ color, transparent: true, opacity: done ? 0.18 : 0.45 })
+        new THREE.MeshBasicMaterial({ color, transparent: true, opacity: delivered ? 0.16 : 0.45 })
       );
       shaft.position.y = -3.2;
       g.add(shaft);
 
       const halo = new THREE.Mesh(
-        new THREE.RingGeometry(2.2, 2.65, 32).rotateX(-Math.PI / 2),
-        new THREE.MeshBasicMaterial({ color, side: THREE.DoubleSide, transparent: true, opacity: 0.8 })
+        new THREE.RingGeometry(2.2, 2.75, 32).rotateX(-Math.PI / 2),
+        new THREE.MeshBasicMaterial({ color, side: THREE.DoubleSide, transparent: true, opacity: 0.82 })
       );
       halo.position.y = 0.22;
       g.add(halo);
+
+      // Extra outer beacon ring if extracted & waiting for drone airlift!
+      if (extracted) {
+        const readyRing = new THREE.Mesh(
+          new THREE.RingGeometry(3.2, 3.65, 32).rotateX(-Math.PI / 2),
+          new THREE.MeshBasicMaterial({ color: 0xfbbf24, side: THREE.DoubleSide, transparent: true, opacity: 0.9 })
+        );
+        readyRing.position.y = 0.35;
+        g.add(readyRing);
+      }
 
       g.position.copy(mathToThree(site.x, site.y, site.z));
       g.userData = { coreSite: site };
@@ -637,33 +770,216 @@ export class PolarScene3D {
     });
   }
 
-  _rebuildXraySurfaceVectors(state, effectiveMaxRadius) {
-    while (this.contourGroup.children.length) {
-      this.contourGroup.remove(this.contourGroup.children[0]);
-    }
-    // Sample −∇h steepest runoff vectors across the deck
-    for (let x = -22; x <= 22; x += 9) {
-      for (let y = -22; y <= 22; y += 9) {
-        const r = Math.hypot(x, y);
-        if (r > effectiveMaxRadius(Math.atan2(y, x)) * 0.88) continue;
+  _rebuildGradientArrows(state) {
+    clearGroup(this.gradientGroup);
+    for (let x = -24; x <= 24; x += 8) {
+      for (let y = -24; y <= 24; y += 8) {
+        if (!isInsideIcebergDomain(x, y, state)) continue;
         const d = deckDerivatives(x, y, state.meltScale);
-        if (d.gradMag < 0.02) continue;
+        if (d.gradMag < 0.025) continue;
         const p0 = mathToThree(x, y, d.z + 0.35);
-        const p1 = mathToThree(x - (d.hx / d.gradMag) * 3.2, y - (d.hy / d.gradMag) * 3.2, d.z + 0.35);
+        const stepLen = Math.min(4.2, 1.6 + d.gradMag * 6.5);
+        const p1 = mathToThree(
+          x - (d.hx / d.gradMag) * stepLen,
+          y - (d.hy / d.gradMag) * stepLen,
+          d.z + 0.35
+        );
         const dir = p1.clone().sub(p0).normalize();
-        const arr = new THREE.ArrowHelper(dir, p0, 3.0, 0x38bdf8, 0.9, 0.5);
-        this.contourGroup.add(arr);
+        const col = d.gradMag > 0.38 ? 0xf97316 : 0x38bdf8;
+        this.gradientGroup.add(new THREE.ArrowHelper(dir, p0, stepLen, col, 0.9, 0.5));
       }
     }
   }
 
   /**
-   * Rebuilds placed 3D Outpost Modules on the glacial deck
+   * Real Marching-Squares 3D Elevation Contour Rings h(x, y) = c across intact domain R
    */
-  syncModules(placedModules, state, activeDrillTargetId = null) {
-    while (this.modulesGroup.children.length) {
-      this.modulesGroup.remove(this.modulesGroup.children[0]);
+  _rebuildContourRings(state) {
+    clearGroup(this.contoursGroup);
+    const levels = [3.5, 5.0, 6.5, 8.0, 9.5, 11.0];
+    const levelColors = [0x38bdf8, 0x22d3ee, 0x34d399, 0xfacc15, 0xfb923c, 0xf87171];
+    const GN = 34;
+    const L = 36;
+    const step = (2 * L) / GN;
+
+    const H = [];
+    const IN = [];
+    for (let i = 0; i <= GN; i++) {
+      H[i] = new Float32Array(GN + 1);
+      IN[i] = new Uint8Array(GN + 1);
+      const x = -L + i * step;
+      for (let j = 0; j <= GN; j++) {
+        const y = -L + j * step;
+        IN[i][j] = isInsideIcebergDomain(x, y, state) ? 1 : 0;
+        H[i][j] = rawDeckHeight(x, y, state.meltScale);
+      }
     }
+
+    levels.forEach((lvl, idx) => {
+      const segs = [];
+      for (let i = 0; i < GN; i++) {
+        const x0 = -L + i * step;
+        const x1 = x0 + step;
+        for (let j = 0; j < GN; j++) {
+          if (!(IN[i][j] && IN[i + 1][j] && IN[i][j + 1] && IN[i + 1][j + 1])) continue;
+          const y0 = -L + j * step;
+          const y1 = y0 + step;
+          const v00 = H[i][j] - lvl;
+          const v10 = H[i + 1][j] - lvl;
+          const v11 = H[i + 1][j + 1] - lvl;
+          const v01 = H[i][j + 1] - lvl;
+
+          const crossings = [];
+          const interp = (a, b, ax, ay, bx, by) => {
+            if ((a < 0 && b >= 0) || (b < 0 && a >= 0)) {
+              const t = a / (a - b);
+              crossings.push([ax + t * (bx - ax), ay + t * (by - ay)]);
+            }
+          };
+          interp(v00, v10, x0, y0, x1, y0);
+          interp(v10, v11, x1, y0, x1, y1);
+          interp(v11, v01, x1, y1, x0, y1);
+          interp(v01, v00, x0, y1, x0, y0);
+
+          if (crossings.length >= 2) {
+            const pA = mathToThree(crossings[0][0], crossings[0][1], lvl + 0.16);
+            const pB = mathToThree(crossings[1][0], crossings[1][1], lvl + 0.16);
+            segs.push(pA.x, pA.y, pA.z, pB.x, pB.y, pB.z);
+          }
+        }
+      }
+      if (segs.length > 0) {
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.Float32BufferAttribute(segs, 3));
+        const mat = new THREE.LineBasicMaterial({ color: levelColors[idx], transparent: true, opacity: 0.9 });
+        this.contoursGroup.add(new THREE.LineSegments(geo, mat));
+      }
+    });
+  }
+
+  /**
+   * Visualizes the Exact Double-Integral Domain R (waterline clipped boundary ∂R + Cartesian grid cells)
+   */
+  _rebuildIntegralDomainOverlay(state) {
+    clearGroup(this.integralDomainGroup);
+
+    // 1. Clipped outer boundary ∂R at z = 0.28m
+    const bPts = [];
+    const NT = 96;
+    for (let i = 0; i <= NT; i++) {
+      const th = (i / NT) * Math.PI * 2;
+      const r = effectiveBoundaryRadius(th, state);
+      bPts.push(mathToThree(r * Math.cos(th), r * Math.sin(th), 0.35));
+    }
+    const bGeo = new THREE.BufferGeometry().setFromPoints(bPts);
+    const bLine = new THREE.Line(bGeo, new THREE.LineBasicMaterial({ color: 0x22d3ee }));
+    this.integralDomainGroup.add(bLine);
+
+    // 2. Quadrature cell grid projected cleanly onto waterline z = 0.25m
+    const N = 22;
+    const L = 36;
+    const step = (2 * L) / N;
+    const segs = [];
+    for (let i = 0; i < N; i++) {
+      const x = -L + (i + 0.5) * step;
+      for (let j = 0; j < N; j++) {
+        const y = -L + (j + 0.5) * step;
+        if (!isInsideIcebergDomain(x, y, state)) continue;
+        const h = rawDeckHeight(x, y, state.meltScale) + 0.12;
+        const hs = step * 0.46;
+        const p1 = mathToThree(x - hs, y - hs, h);
+        const p2 = mathToThree(x + hs, y - hs, h);
+        const p3 = mathToThree(x + hs, y + hs, h);
+        const p4 = mathToThree(x - hs, y + hs, h);
+        segs.push(
+          p1.x, p1.y, p1.z, p2.x, p2.y, p2.z,
+          p2.x, p2.y, p2.z, p3.x, p3.y, p3.z,
+          p3.x, p3.y, p3.z, p4.x, p4.y, p4.z,
+          p4.x, p4.y, p4.z, p1.x, p1.y, p1.z
+        );
+      }
+    }
+    if (segs.length > 0) {
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(segs, 3));
+      const lines = new THREE.LineSegments(
+        geo,
+        new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.45 })
+      );
+      this.integralDomainGroup.add(lines);
+    }
+  }
+
+  /**
+   * Visualizes the TRUE Non-Overlapping Clipped Cryo-Shield Union Area R ∩ (⋃ D_i) + Shelter Optimum Marker
+   */
+  _rebuildCryoUnionOverlay(state, placedModules = [], balance = null) {
+    clearGroup(this.cryoUnionGroup);
+    const cryoMods = placedModules.filter((m) => m.type === 'cryo');
+
+    if (cryoMods.length > 0) {
+      const N = 34;
+      const L = 36;
+      const step = (2 * L) / N;
+      const hs = step * 0.5;
+      const verts = [];
+
+      for (let i = 0; i < N; i++) {
+        const x = -L + (i + 0.5) * step;
+        for (let j = 0; j < N; j++) {
+          const y = -L + (j + 0.5) * step;
+          if (!isInsideIcebergDomain(x, y, state)) continue;
+          let covered = false;
+          for (const m of cryoMods) {
+            if (Math.hypot(x - m.x, y - m.y) <= CRYO_RADIUS_M) {
+              covered = true;
+              break;
+            }
+          }
+          if (!covered) continue;
+          const z = rawDeckHeight(x, y, state.meltScale) + 0.24;
+          const a = mathToThree(x - hs, y - hs, z);
+          const b = mathToThree(x + hs, y - hs, z);
+          const c = mathToThree(x + hs, y + hs, z);
+          const d = mathToThree(x - hs, y + hs, z);
+          verts.push(
+            a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z,
+            a.x, a.y, a.z, c.x, c.y, c.z, d.x, d.y, d.z
+          );
+        }
+      }
+
+      if (verts.length > 0) {
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+        const mat = new THREE.MeshBasicMaterial({
+          color: 0x22d3ee,
+          transparent: true,
+          opacity: 0.34,
+          side: THREE.DoubleSide,
+          depthWrite: false
+        });
+        this.cryoUnionGroup.add(new THREE.Mesh(geo, mat));
+      }
+    }
+
+    // Shelter Global Minimum Marker (App #23)
+    if (balance && balance.bestShelterPoint) {
+      const sp = balance.bestShelterPoint;
+      const marker = new THREE.Mesh(
+        new THREE.OctahedronGeometry(1.1, 0),
+        new THREE.MeshBasicMaterial({ color: 0x34d399, wireframe: true })
+      );
+      marker.position.copy(mathToThree(sp.x, sp.y, sp.z + 1.8));
+      this.cryoUnionGroup.add(marker);
+    }
+  }
+
+  /**
+   * Rebuilds placed 3D Outpost Modules on the glacial deck (with clean GPU resource disposal)
+   */
+  syncModules(placedModules, state, activeDrillTargetId = null, balance = null) {
+    clearGroup(this.modulesGroup);
 
     placedModules.forEach((mod) => {
       const z = rawDeckHeight(mod.x, mod.y, state.meltScale);
@@ -672,7 +988,6 @@ export class PolarScene3D {
       root.userData = { moduleId: mod.id };
 
       if (mod.type === 'drill') {
-        // Heavy 14.5 kt Deep Core Drill Derrick + Laser Bore
         const base = new THREE.Mesh(
           new THREE.CylinderGeometry(2.3, 2.6, 1.0, 8),
           new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.5 })
@@ -680,7 +995,7 @@ export class PolarScene3D {
         base.position.y = 0.5;
         const tower = new THREE.Mesh(
           new THREE.ConeGeometry(1.7, 6.2, 4),
-          new THREE.MeshStandardMaterial({ color: 0xf97316, wireframe: false, flatShading: true })
+          new THREE.MeshStandardMaterial({ color: 0xf97316, flatShading: true })
         );
         tower.position.y = 3.8;
         const laser = new THREE.Mesh(
@@ -688,13 +1003,12 @@ export class PolarScene3D {
           new THREE.MeshBasicMaterial({
             color: activeDrillTargetId ? 0xfbbf24 : 0x38bdf8,
             transparent: true,
-            opacity: activeDrillTargetId ? 0.92 : 0.45
+            opacity: activeDrillTargetId ? 0.92 : 0.42
           })
         );
         laser.position.y = -4.5;
         root.add(base, tower, laser);
       } else if (mod.type === 'ballast') {
-        // Heavy 12.5 kt Twin Cryo-Ballast Counterweight Tanks
         const mat = new THREE.MeshStandardMaterial({ color: 0x0284c7, metalness: 0.35, roughness: 0.35 });
         const pad = new THREE.Mesh(
           new THREE.BoxGeometry(4.2, 0.7, 2.8),
@@ -707,20 +1021,18 @@ export class PolarScene3D {
         t2.position.set(1.05, 1.85, 0);
         root.add(pad, t1, t2);
       } else if (mod.type === 'cryo') {
-        // Cryo-Shield Emitter Spire + Polar Sector Frost Ring (App #23)
         const spire = new THREE.Mesh(
           new THREE.CylinderGeometry(0.5, 1.3, 4.5, 6),
           new THREE.MeshStandardMaterial({ color: 0x67e8f9, emissive: 0x0891b2, emissiveIntensity: 0.45 })
         );
         spire.position.y = 2.25;
         const frostSector = new THREE.Mesh(
-          new THREE.RingGeometry(10.9, 11.5, 40).rotateX(-Math.PI / 2),
-          new THREE.MeshBasicMaterial({ color: 0x67e8f9, transparent: true, opacity: 0.4, side: THREE.DoubleSide })
+          new THREE.RingGeometry(CRYO_RADIUS_M - 0.5, CRYO_RADIUS_M, 40).rotateX(-Math.PI / 2),
+          new THREE.MeshBasicMaterial({ color: 0x67e8f9, transparent: true, opacity: 0.35, side: THREE.DoubleSide })
         );
-        frostSector.position.y = 0.25;
+        frostSector.position.y = 0.28;
         root.add(spire, frostSector);
       } else if (mod.type === 'helipad') {
-        // Illuminated 3D Drone Helipad
         const platform = new THREE.Mesh(
           new THREE.CylinderGeometry(3.0, 3.3, 0.8, 8),
           new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.4 })
@@ -736,10 +1048,21 @@ export class PolarScene3D {
 
       this.modulesGroup.add(root);
     });
+
+    if (this.layers.cryoCoverage) {
+      this._rebuildCryoUnionOverlay(state, placedModules, balance);
+    }
   }
 
   /**
-   * Updates 3D Center of Mass G, Center of Buoyancy B, Plumb Line, Torque Vector & Rigid-Body Target Tilt
+   * Snapshot previous G right before placing/moving a Ballast Tank so player visually sees the shift!
+   */
+  recordPrevCenterOfMass(G) {
+    this.prevG = G ? { ...G } : null;
+  }
+
+  /**
+   * Updates G, B, G_prev delta, Stability Ring, Gravity F_g, Buoyancy F_B & Torque τ vectors
    */
   updateBalanceVisuals(balance) {
     this.lastBalance = balance;
@@ -755,69 +1078,166 @@ export class PolarScene3D {
     this.gProjDot.position.copy(posGProj);
     this.stabilityRing.position.copy(posRingCenter);
 
-    // Color-code stability ring by safety margin
-    if (balance.stabilityRatio > 0.48) {
-      this.stabilityRingMat.color.setHex(0x10b981); // Safe Emerald
-    } else if (balance.stabilityRatio > 0.22) {
-      this.stabilityRingMat.color.setHex(0xf59e0b); // Warning Amber
+    if (this.prevG) {
+      const posPrev = mathToThree(this.prevG.x, this.prevG.y, this.prevG.z);
+      const shift = posG.clone().sub(posPrev);
+      if (shift.length() > 0.15) {
+        this.gPrevGhost.visible = true;
+        this.gPrevGhost.position.copy(posPrev);
+        this.gShiftArrow.visible = true;
+        this.gShiftArrow.position.copy(posPrev);
+        this.gShiftArrow.setDirection(shift.clone().normalize());
+        this.gShiftArrow.setLength(shift.length(), Math.min(1.1, shift.length() * 0.4), 0.55);
+      } else {
+        this.gPrevGhost.visible = false;
+        this.gShiftArrow.visible = false;
+      }
     } else {
-      this.stabilityRingMat.color.setHex(0xef4444); // Critical Red
+      this.gPrevGhost.visible = false;
+      this.gShiftArrow.visible = false;
     }
 
-    // Update plumb line G -> projected G on ring
-    this.plumbLine.geometry.setFromPoints([posG, posGProj]);
+    if (balance.stabilityRatio > 0.48) {
+      this.stabilityRingMat.color.setHex(0x10b981);
+    } else if (balance.stabilityRatio > 0.22) {
+      this.stabilityRingMat.color.setHex(0xf59e0b);
+    } else {
+      this.stabilityRingMat.color.setHex(0xef4444);
+    }
+
+    this.plumbLine.geometry.dispose();
+    this.plumbLine.geometry = new THREE.BufferGeometry().setFromPoints([posG, posGProj]);
     this.plumbLine.computeLineDistances();
 
-    // Update 3D torque arrow τ = (r_G - r_B) × F_g
+    // Forces & Torque vectors
+    const fScale = Math.max(7, Math.min(16, balance.gravityForceMN * 0.015));
+    const bScale = Math.max(7, Math.min(16, balance.buoyancyForceMN * 0.015));
+    this.gravityArrow.position.copy(posG);
+    this.gravityArrow.setDirection(new THREE.Vector3(0, -1, 0));
+    this.gravityArrow.setLength(fScale, 1.8, 0.95);
+
+    this.buoyancyArrow.position.copy(posB);
+    this.buoyancyArrow.setDirection(new THREE.Vector3(0, 1, 0));
+    this.buoyancyArrow.setLength(bScale, 1.8, 0.95);
+
     const tVec = mathToThree(balance.torque.x, balance.torque.y, balance.torque.z);
     const tLen = tVec.length();
     if (tLen > 5) {
       this.torqueArrow.visible = true;
       this.torqueArrow.position.copy(posG);
       this.torqueArrow.setDirection(tVec.normalize());
-      this.torqueArrow.setLength(Math.min(13, 3 + tLen * 0.003), 1.5, 0.85);
+      this.torqueArrow.setLength(Math.min(14, 3.5 + tLen * 0.0028), 1.6, 0.88);
     } else {
       this.torqueArrow.visible = false;
     }
   }
 
   /**
-   * Updates the 3D Parametric Drone Trajectory Ribbon r(t) color-coded by Curvature κ(t)
+   * Updates 3D Drone Parametric Trajectory r(τ), Control Points, Curvature Color Ribbon & Danger Highlights
    */
   updateDroneTrajectory(droneData) {
     this.lastDroneData = droneData;
     const pos = [];
     const col = [];
+    const showCurv = this.layers.droneCurvatureDanger || !droneData.safeFlight;
+
     for (const pt of droneData.points) {
       const p = mathToThree(pt.r.x, pt.r.y, pt.r.z);
       pos.push(p.x, p.y, p.z);
-      // Color by space curvature κ(t): low curvature = cyan -> high curvature = hot amber/coral
-      const kNorm = Math.min(1, pt.kappa / 0.065);
-      const c = new THREE.Color().lerpColors(new THREE.Color(0x22d3ee), new THREE.Color(0xf97316), kNorm);
+      let c;
+      if (pt.isDanger) {
+        c = new THREE.Color(0xef4444); // Bright Red for collision / curvature / G-load danger
+      } else if (showCurv) {
+        const kNorm = Math.min(1, pt.kappa / 0.07);
+        c = new THREE.Color().lerpColors(new THREE.Color(0x22d3ee), new THREE.Color(0xf97316), kNorm);
+      } else {
+        c = new THREE.Color(0x38bdf8);
+      }
       col.push(c.r, c.g, c.b);
     }
+
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
     geo.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
     this.trajectoryLine.geometry.dispose();
     this.trajectoryLine.geometry = geo;
+
+    // Control points P1, P2 markers + dashed control hull
+    clearGroup(this.droneControlGroup);
+    if (showCurv) {
+      const p0 = mathToThree(droneData.P0.x, droneData.P0.y, droneData.P0.z);
+      const p1 = mathToThree(droneData.P1.x, droneData.P1.y, droneData.P1.z);
+      const p2 = mathToThree(droneData.P2.x, droneData.P2.y, droneData.P2.z);
+      const p3 = mathToThree(droneData.P3.x, droneData.P3.y, droneData.P3.z);
+
+      const ctrlLine = new THREE.Line(
+        new THREE.BufferGeometry().setFromPoints([p0, p1, p2, p3]),
+        new THREE.LineDashedMaterial({ color: 0x94a3b8, dashSize: 1.5, gapSize: 1.2 })
+      );
+      ctrlLine.computeLineDistances();
+      this.droneControlGroup.add(ctrlLine);
+
+      [p1, p2].forEach((pt) => {
+        const m = new THREE.Mesh(
+          new THREE.SphereGeometry(0.95, 12, 12),
+          new THREE.MeshBasicMaterial({ color: 0xfbbf24 })
+        );
+        m.position.copy(pt);
+        this.droneControlGroup.add(m);
+      });
+    }
+
+    // Danger spheres, clearance drop-lines, and equal-time speed ticks
+    clearGroup(this.droneDangerGroup);
+    if (showCurv) {
+      // Equal-time speed ticks (every 10% of flight time T)
+      for (let i = 8; i < droneData.points.length - 4; i += 8) {
+        const pt = droneData.points[i];
+        const p = mathToThree(pt.r.x, pt.r.y, pt.r.z);
+        const tickColor = pt.isDanger ? 0xef4444 : 0x67e8f9;
+        const dot = new THREE.Mesh(
+          new THREE.SphereGeometry(pt.isDanger ? 0.9 : 0.45, 10, 10),
+          new THREE.MeshBasicMaterial({ color: tickColor })
+        );
+        dot.position.copy(p);
+        this.droneDangerGroup.add(dot);
+      }
+
+      // Highlight worst terrain/building violation point with red beacon & vertical drop line
+      if (droneData.worstTerrainSample && droneData.minTerrainClearance < 2.2) {
+        const ws = droneData.worstTerrainSample;
+        const pTop = mathToThree(ws.r.x, ws.r.y, ws.r.z);
+        const pSurf = mathToThree(ws.r.x, ws.r.y, ws.surfZ);
+        const warnRing = new THREE.Mesh(
+          new THREE.SphereGeometry(1.5, 14, 14),
+          new THREE.MeshBasicMaterial({ color: 0xef4444, wireframe: true })
+        );
+        warnRing.position.copy(pTop);
+        const dropLine = new THREE.Line(
+          new THREE.BufferGeometry().setFromPoints([pTop, pSurf]),
+          new THREE.LineBasicMaterial({ color: 0xef4444 })
+        );
+        this.droneDangerGroup.add(warnRing, dropLine);
+      }
+    }
+
+    this.droneDangerGroup.visible = this.layers.droneCurvatureDanger || !droneData.safeFlight;
   }
 
-  launchDroneAnimation(carryingCore = false) {
+  launchDroneAnimation(carryingCore = false, onComplete = null, speedMultiplier = 1.0) {
     if (!this.lastDroneData) return;
     this.droneAnim.active = true;
     this.droneAnim.t = 0;
     this.droneAnim.carryingCore = carryingCore;
     this.droneAnim.points = this.lastDroneData.points;
+    this.droneAnim.speedMultiplier = speedMultiplier;
+    this.droneAnim.onComplete = onComplete;
     this.dronePayload.visible = carryingCore;
     this.droneMesh.visible = true;
   }
 
-  /**
-   * Spawns a dramatic 3D detached ice slab that fractures off and sinks into the Arctic sea
-   */
   spawnCalvingChunkEffect(fractureAngle) {
-    const dist = 27;
+    const dist = 26;
     const cx = Math.cos(fractureAngle) * dist;
     const cy = Math.sin(fractureAngle) * dist;
 
@@ -831,17 +1251,11 @@ export class PolarScene3D {
 
     const subChunk = new THREE.Mesh(
       new THREE.DodecahedronGeometry(8.5, 0),
-      new THREE.MeshPhongMaterial({
-        color: 0x0ea5e9,
-        transparent: true,
-        opacity: 0.72,
-        flatShading: true
-      })
+      new THREE.MeshPhongMaterial({ color: 0x0ea5e9, transparent: true, opacity: 0.72, flatShading: true })
     );
     subChunk.scale.set(1.0, 1.9, 1.6);
     subChunk.position.y = -7.0;
 
-    // Glowing fracture plane flash
     const flash = new THREE.PointLight(0x38bdf8, 6.0, 32);
     flash.position.y = 2;
 
@@ -858,34 +1272,24 @@ export class PolarScene3D {
     });
   }
 
-  setSubsurfaceXray(val01) {
-    this.subsurfaceXray = Math.max(0, Math.min(1, val01));
-    // Smoothly transition sea surface from moody polar water (0.78 opacity) to crystal X-ray (0.08 opacity)
-    // and turn the top glacial ice cap into translucent crystal glass so G, B, rock & keel shine through!
-    this.seaMat.opacity = 0.8 - this.subsurfaceXray * 0.72;
-    this.deckMat.opacity = 0.98 - Math.max(0, this.subsurfaceXray - 0.25) * 0.52;
-    this.abyssLight.intensity = 2.4 + this.subsurfaceXray * 4.8;
+  setStormVisuals(active, windShiftRad = 0) {
+    this.stormActive = active;
+    this.windFieldGroup.visible = active || this.layers.gradientField;
+    this.auroraMat.opacity = active ? 0.78 : 0.36;
+    this._rebuildWindField(active ? 2.0 : 1.0, windShiftRad);
   }
 
-  setMathXray(enabled, state) {
-    this.mathXray = enabled;
-    this.xrayGroup.visible = enabled;
-    this.windFieldGroup.visible = enabled || this.stormActive;
-    this.deckMat.wireframe = false;
-    if (enabled && state) {
-      this.rebuildIcebergGeometry(state, this.lastExtrema || [], this.lastExtracted || new Set());
+  setPinnedSite(site) {
+    this.pinnedSite = site;
+    if (site) {
+      this._updateProbeVisual(site.x0, site.y0, true);
+    } else if (!this.layers.tangentPlane) {
+      this.probeGroup.visible = false;
     }
   }
 
-  setStormVisuals(active) {
-    this.stormActive = active;
-    this.windFieldGroup.visible = active || this.mathXray;
-    this.auroraMat.opacity = active ? 0.78 : 0.38;
-  }
-
-  cacheExtremaRefs(extrema, extractedIds) {
-    this.lastExtrema = extrema;
-    this.lastExtracted = extractedIds;
+  getCurrentTilt() {
+    return { pitch: this.currentPitch, roll: this.currentRoll };
   }
 
   _bindInteractions() {
@@ -904,16 +1308,19 @@ export class PolarScene3D {
       this.raycaster.setFromCamera(this.pointer, this.camera);
       const hits = this.raycaster.intersectObject(this.deckMesh, false);
       if (hits.length > 0) {
-        // Convert hit point into icebergPivot's local un-tilted frame so (x, y) match exact surface domain!
         const localPt = this.icebergPivot.worldToLocal(hits[0].point.clone());
         const mPt = threeToMath(localPt);
         if (mPt.z > 0.45) {
-          this._updateProbeVisual(mPt.x, mPt.y);
+          this._updateProbeVisual(mPt.x, mPt.y, false);
           this.callbacks.onHoverSurface?.(mPt.x, mPt.y);
           return;
         }
       }
-      this.probeGroup.visible = false;
+      if (this.pinnedSite) {
+        this._updateProbeVisual(this.pinnedSite.x0, this.pinnedSite.y0, true);
+      } else {
+        this.probeGroup.visible = false;
+      }
       this.callbacks.onHoverSurface?.(null, null);
     });
 
@@ -922,12 +1329,10 @@ export class PolarScene3D {
     });
 
     this.renderer.domElement.addEventListener('pointerup', (e) => {
-      // Distinguish click from camera orbit drag
       if (Math.hypot(e.clientX - downPos.x, e.clientY - downPos.y) > 9) return;
       updatePointer(e);
       this.raycaster.setFromCamera(this.pointer, this.camera);
 
-      // First check if clicking an existing placed module (for Deconstruct mode)
       const modHits = this.raycaster.intersectObjects(this.modulesGroup.children, true);
       if (modHits.length > 0) {
         let obj = modHits[0].object;
@@ -938,35 +1343,34 @@ export class PolarScene3D {
         }
       }
 
-      // Otherwise check click on iceberg top deck
       const deckHits = this.raycaster.intersectObject(this.deckMesh, false);
       if (deckHits.length > 0) {
         const localPt = this.icebergPivot.worldToLocal(deckHits[0].point.clone());
         const mPt = threeToMath(localPt);
-        if (mPt.z > 0.5) {
+        if (mPt.z > 0.45) {
           this.callbacks.onClickSurface?.(mPt.x, mPt.y);
         }
       }
     });
   }
 
-  _updateProbeVisual(x, y) {
+  _updateProbeVisual(x, y, forceTangent = false) {
     const meltScale = this.callbacks.getMeltScale ? this.callbacks.getMeltScale() : 1.0;
     const d = deckDerivatives(x, y, meltScale);
-    const p = mathToThree(x, y, d.z + 0.12);
+    const p = mathToThree(x, y, d.z + 0.14);
 
     this.probeGroup.visible = true;
     this.probeRing.position.copy(p);
     this.tangentQuad.position.copy(p);
 
-    // Orient tangent plane quad perpendicular to surface normal n = <-h_x, -h_y, 1>
     const nThree = mathToThree(d.normal.x, d.normal.y, d.normal.z).normalize();
     this.tangentQuad.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), nThree);
-
     this.normalArrow.position.copy(p);
     this.normalArrow.setDirection(nThree);
-    this.normalArrow.visible = this.mathXray;
-    this.tangentQuad.visible = true;
+
+    const showTP = this.layers.tangentPlane || forceTangent;
+    this.tangentQuad.visible = showTP;
+    this.normalArrow.visible = showTP;
   }
 
   resetTilt() {
@@ -975,27 +1379,46 @@ export class PolarScene3D {
     this.velPitch = 0;
     this.velRoll = 0;
     this.capsizeAnimProgress = 0;
+    this.prevG = null;
+    this.pinnedSite = null;
+    this.gPrevGhost.visible = false;
+    this.gShiftArrow.visible = false;
     this.icebergPivot.position.y = 0;
+    this.icebergPivot.rotation.set(0, 0, 0);
+    // Clean up any active calved chunks & drone animation
+    while (this.calvedChunks.length > 0) {
+      const c = this.calvedChunks.pop();
+      this.scene.remove(c.mesh);
+      disposeObject3D(c.mesh);
+    }
+    this.droneAnim.active = false;
+    this.droneAnim.onComplete = null;
+    this.droneMesh.visible = false;
   }
 
-  /**
-   * 60 FPS Render & Rigid-Body Angular Dynamics Loop
-   */
   tick() {
     const dt = Math.min(0.05, this.clock.getDelta());
     const elapsed = this.clock.elapsedTime;
 
-    // 1. Animate ocean surface waves
+    // Measure live FPS over 500ms windows
+    this._fpsFrames += 1;
+    const now = performance.now();
+    if (now - this._fpsLastTime >= 500) {
+      this.measuredFps = Math.round((this._fpsFrames * 1000) / (now - this._fpsLastTime));
+      this._fpsFrames = 0;
+      this._fpsLastTime = now;
+    }
+
+    // 1. Ocean wave animation
     const seaPos = this.seaGeo.attributes.position;
     for (let i = 0; i < seaPos.count; i++) {
       const vx = seaPos.getX(i);
       const vz = seaPos.getZ(i);
-      const wave = 0.24 * Math.sin(vx * 0.09 + elapsed * 1.4) + 0.18 * Math.cos(vz * 0.08 + elapsed * 1.1);
-      seaPos.setY(i, wave);
+      seaPos.setY(i, 0.22 * Math.sin(vx * 0.09 + elapsed * 1.4) + 0.16 * Math.cos(vz * 0.08 + elapsed * 1.1));
     }
     seaPos.needsUpdate = true;
 
-    // 2. Animate 3D Aurora Borealis curtains
+    // 2. Aurora curtains
     const aurPos = this.auroraGeo.attributes.position;
     const stormBoost = this.stormActive ? 2.1 : 1.0;
     for (let i = 0; i < aurPos.count; i++) {
@@ -1003,12 +1426,12 @@ export class PolarScene3D {
       const ay = aurPos.getY(i);
       aurPos.setZ(
         i,
-        6.5 * stormBoost * Math.sin(ax * 0.045 + elapsed * 0.9) + 2.5 * Math.cos(ay * 0.12 + elapsed * 1.4)
+        6.2 * stormBoost * Math.sin(ax * 0.045 + elapsed * 0.9) + 2.4 * Math.cos(ay * 0.12 + elapsed * 1.4)
       );
     }
     aurPos.needsUpdate = true;
 
-    // 3. Animate drifting snow
+    // 3. Snowfall
     const sPos = this.snowPoints.geometry.attributes.position;
     for (let i = 0; i < sPos.count; i++) {
       let sy = sPos.getY(i) - dt * (this.stormActive ? 8.5 : 3.5);
@@ -1020,10 +1443,9 @@ export class PolarScene3D {
     }
     sPos.needsUpdate = true;
 
-    // 4. Rigid-body Iceberg Pitch/Roll Spring-Damper + Bobbing (or 180° Capsize Flip!)
+    // 4. Inertia-scaled Simplified Rotational Response (ω² ~ K_restore / I)
     if (this.lastBalance) {
       if (this.lastBalance.isCapsized) {
-        // Dramatic 180° overturning flip along torque direction!
         this.capsizeAnimProgress = Math.min(1, this.capsizeAnimProgress + dt * 0.55);
         const flipAngle = this.capsizeAnimProgress * Math.PI * 0.92;
         const dirSignX = this.lastBalance.dyGB >= 0 ? -1 : 1;
@@ -1034,26 +1456,27 @@ export class PolarScene3D {
       } else if (this.lastBalance.isSunk) {
         this.icebergPivot.position.y = THREE.MathUtils.lerp(this.icebergPivot.position.y, -14, dt * 1.2);
       } else {
-        // Exact mapping: +dxGB (East heavy) -> -Z roll; +dyGB (North heavy) -> -X pitch
-        const targetRollZ = this.lastBalance.targetRoll + 0.012 * Math.sin(elapsed * 1.3);
-        const targetPitchX = -this.lastBalance.targetPitch + 0.01 * Math.cos(elapsed * 1.05);
+        const targetRollZ = this.lastBalance.targetRoll + 0.01 * Math.sin(elapsed * 1.3);
+        const targetPitchX = -this.lastBalance.targetPitch + 0.009 * Math.cos(elapsed * 1.05);
 
-        const kSpring = 14.0;
-        const cDamp = 5.2;
-        this.velRoll += ((targetRollZ - this.currentRoll) * kSpring - this.velRoll * cDamp) * dt;
-        this.velPitch += ((targetPitchX - this.currentPitch) * kSpring - this.velPitch * cDamp) * dt;
+        const kRoll = Math.min(26, Math.max(8, (this.lastBalance.omegaRoll || 3.5) ** 2));
+        const kPitch = Math.min(26, Math.max(8, (this.lastBalance.omegaPitch || 3.5) ** 2));
+        const cDamp = 5.4;
+
+        this.velRoll += ((targetRollZ - this.currentRoll) * kRoll - this.velRoll * cDamp) * dt;
+        this.velPitch += ((targetPitchX - this.currentPitch) * kPitch - this.velPitch * cDamp) * dt;
         this.currentRoll += this.velRoll * dt;
         this.currentPitch += this.velPitch * dt;
 
         this.icebergPivot.rotation.z = this.currentRoll;
         this.icebergPivot.rotation.x = this.currentPitch;
-        this.icebergPivot.position.y = 0.25 * Math.sin(elapsed * 1.15);
+        this.icebergPivot.position.y = 0.22 * Math.sin(elapsed * 1.15);
       }
     }
 
-    // Rotate ice-core crystals gently
+    // Rotate beacons gently
     this.coresGroup.children.forEach((g, idx) => {
-      if (g.children[0]) g.children[0].rotation.y = elapsed * 1.6 + idx;
+      if (g.children[0]) g.children[0].rotation.y = elapsed * 1.5 + idx;
     });
 
     // 5. Supply vessel gentle ocean bob
@@ -1062,27 +1485,28 @@ export class PolarScene3D {
       this.supplyVessel.rotation.z = 0.03 * Math.cos(elapsed * 1.2);
     }
 
-    // 6. Animate 3D Drone along parametric trajectory r(t)
+    // 6. Animate 3D Drone along r_phys(τ) and invoke completion callback upon arrival!
     if (this.droneAnim.active && this.droneAnim.points.length > 1) {
-      this.droneAnim.t += dt * 0.36;
+      this.droneAnim.t += dt * 0.42 * this.droneAnim.speedMultiplier;
       if (this.droneAnim.t >= 1) {
+        const cb = this.droneAnim.onComplete;
         this.droneAnim.active = false;
+        this.droneAnim.onComplete = null;
         this.droneMesh.visible = false;
+        if (typeof cb === 'function') cb();
       } else {
-        // If carrying core, fly from Helipad (t=1) back to Supply Ship (t=0); else Ship (0) -> Helipad (1)
-        const paramT = this.droneAnim.carryingCore ? 1 - this.droneAnim.t : this.droneAnim.t;
+        const paramS = this.droneAnim.carryingCore ? 1 - this.droneAnim.t : this.droneAnim.t;
         const idx = Math.min(
           this.droneAnim.points.length - 1,
-          Math.floor(paramT * (this.droneAnim.points.length - 1))
+          Math.floor(paramS * (this.droneAnim.points.length - 1))
         );
         const sample = this.droneAnim.points[idx];
-        const pos = mathToThree(sample.r.x, sample.r.y, sample.r.z);
-        this.droneMesh.position.copy(pos);
-        this.droneMesh.rotation.y = elapsed * 3.0;
+        this.droneMesh.position.copy(mathToThree(sample.r.x, sample.r.y, sample.r.z));
+        this.droneMesh.rotation.y = elapsed * 3.2;
       }
     }
 
-    // 7. Animate detached Calving ice chunks sinking into the sea
+    // 7. Calved chunks sinking + GPU disposal on cleanup
     for (let i = this.calvedChunks.length - 1; i >= 0; i--) {
       const c = this.calvedChunks[i];
       c.age += dt;
@@ -1092,6 +1516,7 @@ export class PolarScene3D {
       c.flash.intensity = Math.max(0, 6.0 - c.age * 4.5);
       if (c.age > 4.5) {
         this.scene.remove(c.mesh);
+        disposeObject3D(c.mesh);
         this.calvedChunks.splice(i, 1);
       }
     }

@@ -1,0 +1,426 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>DRIFT: The Melting Iceberg Outpost — Multivariable Calculus Lab</title>
+  <link rel="stylesheet" href="./css/styles.css">
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "./vendor/three.module.min.js",
+        "three/addons/": "./vendor/addons/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <!-- Top Command Header -->
+  <header class="cockpit-header">
+    <div class="brand-block">
+      <span class="brand-emblem" aria-hidden="true">❄</span>
+      <div>
+        <h1 id="app-title">DRIFT: THE MELTING ICEBERG OUTPOST</h1>
+        <p id="app-subtitle" class="brand-sub">Multivariable Calculus Real-Time Polar Physics &amp; Strategy Lab</p>
+      </div>
+    </div>
+
+    <!-- Core Mission Metrics -->
+    <div class="telemetry-strip" role="status" aria-live="polite">
+      <div class="metric-pill">
+        <span class="metric-label" id="lbl-cycle">CYCLE</span>
+        <strong class="metric-val" id="val-cycle">1</strong>
+      </div>
+      <div class="metric-pill">
+        <span class="metric-label" id="lbl-cores">ICE CORES</span>
+        <strong class="metric-val accent-gold" id="val-cores">0 / 3</strong>
+      </div>
+      <div class="metric-pill">
+        <span class="metric-label" id="lbl-stability">STABILITY</span>
+        <strong class="metric-val accent-emerald" id="val-stability">86%</strong>
+      </div>
+      <div class="metric-pill">
+        <span class="metric-label" id="lbl-buoyancy">BUOYANCY</span>
+        <strong class="metric-val accent-cyan" id="val-buoyancy">94.2 kt</strong>
+      </div>
+    </div>
+
+    <!-- Action & Presentation Controls -->
+    <nav class="header-actions" aria-label="Simulation and presentation controls">
+      <button type="button" id="btn-play" class="btn-chip">▶ <span id="txt-play">AUTO DRIFT</span></button>
+      <button type="button" id="btn-step" class="btn-chip"><span id="txt-step">+1 CYCLE</span></button>
+      <button type="button" id="btn-xray" class="btn-chip btn-xray" aria-pressed="false">
+        <span aria-hidden="true">◈</span> <span id="txt-xray">MATH X-RAY</span>
+      </button>
+      <button type="button" id="btn-ledger" class="btn-chip btn-ledger">
+        <span aria-hidden="true">∑</span> <span id="txt-ledger">32 MATH APPS</span>
+      </button>
+      <button type="button" id="btn-sandbox" class="btn-chip" popovertarget="sandbox-menu">
+        <span aria-hidden="true">⚡</span> <span id="txt-sandbox">DEMO SANDBOX</span>
+      </button>
+      <button type="button" id="btn-briefing" class="btn-chip"><span id="txt-briefing">BRIEFING</span></button>
+      <button type="button" id="btn-audio" class="btn-chip" aria-label="Toggle audio" aria-pressed="true">🔊</button>
+      <button type="button" id="btn-lang" class="btn-chip">中文</button>
+      <button type="button" id="btn-reset" class="btn-chip btn-subtle"><span id="txt-reset">RESET</span></button>
+    </nav>
+  </header>
+
+  <!-- Native HTML Popover for Live Classroom Presentation Sandbox Triggers -->
+  <div id="sandbox-menu" popover="auto" class="sandbox-popover">
+    <p class="popover-heading">Classroom Demo Triggers</p>
+    <button type="button" id="sb-calve" class="btn-popover">⚡ Trigger Calving Fracture</button>
+    <button type="button" id="sb-aurora" class="btn-popover">🌌 Toggle Aurora Wind Storm</button>
+    <button type="button" id="sb-drone" class="btn-popover">🚁 Test 3D Drone Flight</button>
+    <button type="button" id="sb-xray-max" class="btn-popover">🌊 Full Underwater X-Ray</button>
+  </div>
+
+  <!-- 3-Column Command Cockpit -->
+  <main class="cockpit-grid">
+    <!-- LEFT PANEL: Ocean Thermal Field T(X,Y) & Outpost Module Palette -->
+    <aside class="panel panel-left" aria-labelledby="h-thermal">
+      <section class="card">
+        <div class="card-head">
+          <h2 id="h-thermal">Ocean Thermal Field T(X, Y)</h2>
+          <span class="coords-badge" id="val-world-coords">(-8.0, 6.0) km</span>
+        </div>
+        <p id="txt-thermal-hint" class="card-hint">
+          Steer along steepest cooling −∇T to slow melting &amp; prevent thermal calving.
+        </p>
+
+        <div class="thermal-canvas-wrap">
+          <canvas id="thermal-canvas" aria-label="2D Ocean Temperature Contour and Gradient Field"></canvas>
+        </div>
+
+        <div class="slider-group">
+          <div class="slider-header">
+            <label for="slider-heading" id="lbl-heading">Thruster Heading θ</label>
+            <span class="mono-val" id="val-heading">-135°</span>
+          </div>
+          <input type="range" id="slider-heading" min="-180" max="180" step="1" value="-135">
+        </div>
+
+        <button type="button" id="btn-align-grad" class="btn-action btn-cyan">
+          <span id="txt-align-grad">Align to −∇T (Optimal Cooling)</span>
+        </button>
+
+        <dl class="mini-telemetry-grid">
+          <div>
+            <dt id="lbl-temp">Water Temp T</dt>
+            <dd id="val-temp">+2.45 °C</dd>
+          </div>
+          <div>
+            <dt id="lbl-gradmag">Front Stress ‖∇T‖</dt>
+            <dd id="val-gradmag">0.052 °C/km</dd>
+          </div>
+          <div>
+            <dt id="lbl-dirderiv">Dir. Deriv D_u T</dt>
+            <dd id="val-dirderiv">-0.048 °C/km</dd>
+          </div>
+          <div>
+            <dt id="lbl-chain">Chain Rule dT/dt</dt>
+            <dd id="val-chain">-0.112 °C/cyc</dd>
+          </div>
+        </dl>
+      </section>
+
+      <!-- Module Deployment Palette -->
+      <section class="card">
+        <h2 id="h-modules">Outpost Modules (Click Deck to Deploy)</h2>
+        <div class="module-list" role="radiogroup" aria-labelledby="h-modules">
+          <button type="button" class="module-btn active" data-module="drill" aria-pressed="true">
+            <span class="mod-icon mod-orange" aria-hidden="true">⛏</span>
+            <span class="mod-info">
+              <strong id="txt-mod-drill">Deep Core Drill</strong>
+              <small id="txt-mod-drill-desc">14.5 kt • Deploy near CORE-α/β/γ extrema to extract ancient cores</small>
+            </span>
+          </button>
+
+          <button type="button" class="module-btn" data-module="ballast" aria-pressed="false">
+            <span class="mod-icon mod-blue" aria-hidden="true">⚖</span>
+            <span class="mod-info">
+              <strong id="txt-mod-ballast">Cryo-Ballast Tank</strong>
+              <small id="txt-mod-ballast-desc">12.5 kt • Heavy counterweight to pull Center of Mass G back to B</small>
+            </span>
+          </button>
+
+          <button type="button" class="module-btn" data-module="cryo" aria-pressed="false">
+            <span class="mod-icon mod-cyan" aria-hidden="true">❄</span>
+            <span class="mod-info">
+              <strong id="txt-mod-cryo">Cryo-Shield Tower</strong>
+              <small id="txt-mod-cryo-desc">5.2 kt • Slows local ablation over polar sector ∬ r dr dθ</small>
+            </span>
+          </button>
+
+          <button type="button" class="module-btn" data-module="helipad" aria-pressed="false">
+            <span class="mod-icon mod-emerald" aria-hidden="true">H</span>
+            <span class="mod-info">
+              <strong id="txt-mod-helipad">Drone Helipad</strong>
+              <small id="txt-mod-helipad-desc">3.8 kt • Relocates 3D parametric drone landing target P₃</small>
+            </span>
+          </button>
+
+          <button type="button" class="module-btn" data-module="remove" aria-pressed="false">
+            <span class="mod-icon mod-red" aria-hidden="true">✕</span>
+            <span class="mod-info">
+              <strong id="txt-mod-remove">Deconstruct Mode</strong>
+              <small id="txt-mod-remove-desc">Click any placed module on the iceberg to remove it</small>
+            </span>
+          </button>
+        </div>
+      </section>
+    </aside>
+
+    <!-- CENTER VIEWPORT: 3D Interactive Dual-Layer Iceberg & HUD Overlays -->
+    <section class="viewport-panel" aria-label="3D Interactive Iceberg Simulation">
+      <div id="three-container" class="three-stage"></div>
+
+      <!-- Top Floating HUD Container: Extrema Badges + Hover Probe (Zero Overlap Flex) -->
+      <div class="viewport-top-hud">
+        <div class="core-badges-box">
+          <div class="core-badges-bar">
+            <div class="core-badge" id="badge-core-alpha">
+              <span class="dot dot-gold"></span>
+              <span id="txt-badge-alpha"><strong>CORE-α</strong> (Max, D&gt;0)</span>
+            </div>
+            <div class="core-badge" id="badge-core-beta">
+              <span class="dot dot-cyan"></span>
+              <span id="txt-badge-beta"><strong>CORE-β</strong> (Min, D&gt;0)</span>
+            </div>
+            <div class="core-badge" id="badge-core-gamma">
+              <span class="dot dot-magenta"></span>
+              <span id="txt-badge-gamma"><strong>CORE-γ</strong> (Saddle, D&lt;0)</span>
+            </div>
+          </div>
+
+          <!-- Math X-Ray Live Equation Overlay (visible when MATH X-RAY is toggled ON) -->
+          <div id="xray-hud-overlay" class="xray-hud-overlay" hidden>
+            <div class="xray-formula-card">
+              <span class="xray-tag" id="xray-tag-balance">∭ Triple Integral Balance</span>
+              <code id="xray-eq-balance">G = (-0.82, 0.54, -9.1) m | B = (-0.12, 0.08, -11.4) m | Δr_⊥ = 0.84 / 5.40 m</code>
+            </div>
+            <div class="xray-formula-card">
+              <span class="xray-tag" id="xray-tag-torque">τ = (r_G − r_B) × F_g</span>
+              <code id="xray-eq-torque">‖τ‖ = 642.5 MN·m | Tilt = (2.8°, -3.4°)</code>
+            </div>
+            <div class="xray-formula-card">
+              <span class="xray-tag" id="xray-tag-drone">r(t) 3D Drone &amp; Curvature κ</span>
+              <code id="xray-eq-drone">L = ∫‖r′(t)‖dt = 88.4 m | κ_max = 0.0312 m⁻¹ | θ_land = 24.5°</code>
+            </div>
+          </div>
+        </div>
+
+        <!-- Live Surface Hover Calculus Probe Readout -->
+        <div class="hover-probe-card" id="hover-probe-card">
+          <div class="probe-title">
+            <span id="txt-probe-title">Surface Calculus Probe</span>
+            <span id="val-probe-class" class="probe-tag">Regular Surface</span>
+          </div>
+          <div class="probe-formula" id="val-probe-coords">(x, y, h) = (0.0, 0.0, 7.20) m</div>
+          <div class="probe-formula" id="val-probe-grad">∇h = ⟨0.00, 0.00⟩ | D = +0.0012</div>
+          <div class="probe-formula" id="val-probe-tangent">Tangent L(x,y): |h − L| = 0.002 m</div>
+        </div>
+      </div>
+
+      <!-- Emergency 10s Calving / Overload Rebalance Banner -->
+      <div id="emergency-banner" class="emergency-banner" hidden>
+        <div class="emergency-text">
+          <strong id="txt-emerg-title">CALVING FRACTURE! EMERGENCY REBALANCE</strong>
+          <span id="txt-emerg-sub">Parabolic slab detached — counter-place Ballast Tank before capsize!</span>
+        </div>
+        <div class="emergency-timer" id="val-emerg-timer">10.0s</div>
+      </div>
+
+      <!-- Bottom Floating Bar: Subsurface X-Ray Slider + Core Extraction / Drone Launch -->
+      <div class="viewport-bottom-bar">
+        <div class="xray-slider-box">
+          <div class="slider-header">
+            <label for="slider-subsurface" id="lbl-subsurface">Subsurface Abyssal X-Ray</label>
+            <span class="mono-val" id="val-subsurface">40%</span>
+          </div>
+          <input type="range" id="slider-subsurface" min="0" max="100" step="1" value="40">
+          <div class="legend-inline">
+            <span><i class="swatch swatch-red"></i> <span id="leg-g">G (Center of Mass)</span></span>
+            <span><i class="swatch swatch-cyan"></i> <span id="leg-b">B (Center of Buoyancy)</span></span>
+            <span><i class="swatch swatch-rock"></i> <span id="leg-rock">Moraine Rock ρ(x,y,z)</span></span>
+          </div>
+        </div>
+
+        <div class="viewport-cta-box">
+          <button type="button" id="btn-extract-core" class="btn-action btn-gold" hidden>
+            ⚡ <span id="txt-extract-btn">EXTRACT ICE CORE &amp; AIRLIFT</span>
+          </button>
+          <button type="button" id="btn-launch-drone" class="btn-action btn-cyan">
+            🚁 <span id="txt-drone-btn">LAUNCH 3D SUPPLY DRONE</span>
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- RIGHT PANEL: Lagrange Multiplier Optimizer, Drone Vector Controls & 3-Pillar Math Telemetry -->
+    <aside class="panel panel-right" aria-labelledby="h-lagrange">
+      <section class="card">
+        <div class="card-head">
+          <h2 id="h-lagrange">Lagrange Reactor Optimizer</h2>
+          <span class="eff-badge" id="val-lagrange-eff">Eff: 98.4%</span>
+        </div>
+        <p id="txt-lagrange-sub" class="card-hint mono-hint">
+          Max S(x,y) = 10·x^α·y^β  s.t.  g(x,y) = x + 1.25y = 100 MW
+        </p>
+
+        <div class="lagrange-canvas-wrap">
+          <canvas id="lagrange-canvas" aria-label="Lagrange Multiplier Indifference Curves and Budget Tangency"></canvas>
+        </div>
+
+        <div class="slider-group">
+          <div class="slider-header">
+            <label for="slider-cryo" id="lbl-cryo-alloc">Cryo-Cooling Power (x)</label>
+            <span class="mono-val" id="val-cryo-alloc">52 MW | y = 38.4 MW</span>
+          </div>
+          <input type="range" id="slider-cryo" min="8" max="92" step="1" value="52">
+        </div>
+
+        <button type="button" id="btn-snap-lagrange" class="btn-action btn-emerald">
+          <span id="txt-snap-lagrange">Snap to ∇S = λ∇g Optimum</span>
+        </button>
+      </section>
+
+      <!-- 3D Drone Parametric Trajectory Tuning -->
+      <section class="card">
+        <h2 id="h-drone-tuning">3D Drone Vector Trajectory r(t)</h2>
+        <div class="slider-group">
+          <div class="slider-header">
+            <label for="slider-apex" id="lbl-apex">Trajectory Apex Altitude</label>
+            <span class="mono-val" id="val-apex">18 m</span>
+          </div>
+          <input type="range" id="slider-apex" min="8" max="36" step="1" value="18">
+        </div>
+        <div class="slider-group">
+          <div class="slider-header">
+            <label for="slider-windcomp" id="lbl-windcomp">Aurora Wind Compensation</label>
+            <span class="mono-val" id="val-windcomp">70%</span>
+          </div>
+          <input type="range" id="slider-windcomp" min="0" max="100" step="5" value="70">
+        </div>
+      </section>
+
+      <!-- Live 3-Pillar Multivariable Calculus Readouts (Native <details> Accordions) -->
+      <section class="card math-accordions" aria-labelledby="h-math-panel">
+        <h2 id="h-math-panel">Live Multivariable Calculus Telemetry</h2>
+
+        <details open>
+          <summary id="sum-pillar-c">III. Multiple Integrals &amp; Balance (Apps 22–32)</summary>
+          <dl class="formula-dl" id="dl-pillar-c"></dl>
+        </details>
+
+        <details open>
+          <summary id="sum-pillar-b">II. Gradients, Hessian &amp; Lagrange (Apps 11–21)</summary>
+          <dl class="formula-dl" id="dl-pillar-b"></dl>
+        </details>
+
+        <details>
+          <summary id="sum-pillar-a">I. Vectors &amp; 3D Motion r(t) (Apps 1–10)</summary>
+          <dl class="formula-dl" id="dl-pillar-a"></dl>
+        </details>
+      </section>
+    </aside>
+  </main>
+
+  <!-- MODAL 1: Mission Briefing Dialog (Native <dialog> with light-dismiss) -->
+  <dialog id="briefing-dialog" closedby="any" aria-labelledby="brief-title">
+    <div class="modal-inner">
+      <div class="modal-header">
+        <h1 id="brief-title">MISSION BRIEFING: PROJECT DRIFT</h1>
+        <form method="dialog">
+          <button type="submit" class="btn-close" aria-label="Close briefing">✕</button>
+        </form>
+      </div>
+      <p id="brief-lead" class="modal-lead">
+        Your Arctic research colony rests atop a drifting, non-uniformly melting 3D iceberg. Every visual and rule is governed in real time by Multivariable Calculus.
+      </p>
+      <div class="brief-steps">
+        <article class="brief-card">
+          <h2 id="brief-s1-title">1. Thermal Gradient Navigation (−∇T)</h2>
+          <p id="brief-s1-body">
+            Steer the iceberg along −∇T(X,Y) on the left contour map to escape warm currents and minimize dT/dt = ∇T · v.
+          </p>
+        </article>
+        <article class="brief-card">
+          <h2 id="brief-s2-title">2. Triple Integrals &amp; Center-of-Mass Balance (G vs. B)</h2>
+          <p id="brief-s2-body">
+            Slide "Subsurface X-Ray" to inspect the 90% submerged glacial keel. Keep the Red Center of Mass G aligned over the Cyan Center of Buoyancy B (|G_xy − B_xy| &lt; 5.4 m) or torque τ = (r_G − r_B) × F_g will flip the iceberg!
+          </p>
+        </article>
+        <article class="brief-card">
+          <h2 id="brief-s3-title">3. Extract 3 Extrema Ice Cores &amp; 3D Drone Airlift</h2>
+          <p id="brief-s3-body">
+            Deploy the heavy 14.5 kt Deep Core Drill onto the 3 Hessian critical points (Local Max CORE-α, Local Min CORE-β, Saddle CORE-γ) while counter-balancing with Ballast Tanks, then airlift via 3D trajectory r(t)!
+          </p>
+        </article>
+      </div>
+      <form method="dialog" class="modal-footer">
+        <button type="submit" class="btn-action btn-cyan btn-lg" autofocus id="btn-start-mission">
+          ENTER COMMAND COCKPIT
+        </button>
+      </form>
+    </div>
+  </dialog>
+
+  <!-- MODAL 2: Live 32 Multivariable Calculus Applications Ledger (For Grading & Math Document) -->
+  <dialog id="ledger-dialog" class="ledger-modal" closedby="any" aria-labelledby="ledger-title">
+    <div class="modal-inner">
+      <div class="modal-header">
+        <div>
+          <h1 id="ledger-title">32 Live Multivariable Calculus Applications Ledger</h1>
+          <p class="modal-sub">Every value below is computed live from your current 3D iceberg, thermal field, drone curve &amp; reactor state.</p>
+        </div>
+        <div class="ledger-actions">
+          <button type="button" id="btn-copy-markdown" class="btn-action btn-emerald">
+            📋 <span id="txt-copy-report">Copy Markdown Table for Math Doc</span>
+          </button>
+          <form method="dialog">
+            <button type="submit" class="btn-close" aria-label="Close ledger">✕</button>
+          </form>
+        </div>
+      </div>
+      <p id="copy-toast" class="copy-toast" hidden></p>
+      <div class="ledger-table-wrap">
+        <table class="ledger-table">
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Pillar</th>
+              <th>Mathematical Concept</th>
+              <th>Exact Location in Game</th>
+              <th>Model / Formula</th>
+              <th>Live Computed Value</th>
+              <th>Gameplay &amp; System Effect</th>
+            </tr>
+          </thead>
+          <tbody id="ledger-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- MODAL 3: Victory / Capsize / Meltdown Summary Dialog -->
+  <dialog id="endgame-dialog" closedby="any" aria-labelledby="endgame-title">
+    <div class="modal-inner">
+      <div class="modal-header">
+        <h1 id="endgame-title">MISSION SUMMARY</h1>
+        <form method="dialog">
+          <button type="submit" class="btn-close" aria-label="Close summary">✕</button>
+        </form>
+      </div>
+      <p id="endgame-desc" class="modal-lead"></p>
+      <dl class="summary-stats" id="endgame-stats"></dl>
+      <div class="modal-footer">
+        <button type="button" id="btn-play-again" class="btn-action btn-cyan btn-lg">
+          LAUNCH NEW EXPEDITION
+        </button>
+      </div>
+    </div>
+  </dialog>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>
